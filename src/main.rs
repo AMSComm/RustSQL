@@ -91,8 +91,14 @@ async fn run_app(args: CliArgs) -> Result<()> {
         state.format = OutputFormat::Json;
     } else if args.markdown {
         state.format = OutputFormat::Markdown;
-    } else if args.expanded {
-        state.format = OutputFormat::Expanded;
+    } else if args.no_align {
+        state.format = OutputFormat::Unaligned;
+    }
+
+    if args.expanded {
+        if !args.no_align {
+            state.format = OutputFormat::Expanded;
+        }
         state.expanded = rustsql::meta::ExpandedMode::On;
     }
 

@@ -69,6 +69,15 @@ fn test_cli_no_psqlrc_flag() {
 }
 
 #[test]
+fn test_cli_no_align_flag() {
+    let args = CliArgs::parse_from(["rsql", "-A", "-c", "SELECT 1;"]);
+    assert!(args.no_align);
+
+    let args_long = CliArgs::parse_from(["rsql", "--no-align", "-c", "SELECT 1;"]);
+    assert!(args_long.no_align);
+}
+
+#[test]
 fn test_cli_csv_tsv_conflict() {
     let res = CliArgs::try_parse_from(["rsql", "--csv", "--tsv", "-c", "SELECT 1;"]);
     assert!(res.is_err());

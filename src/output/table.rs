@@ -172,6 +172,40 @@ pub fn format_table(result: &QueryResult, tuples_only: bool, border: u8) -> Resu
     Ok(out)
 }
 
+pub fn format_unaligned(result: &QueryResult, tuples_only: bool, field_sep: &str) -> Result<String> {
+    if result.columns.is_empty() {
+        if tuples_only {
+            return Ok(String::new());
+        }
+        if let Some(tag) = &result.command_tag {
+            return Ok(format!("{}\n", tag));
+        }
+        return Ok("(empty)\n".to_string());
+    }
+
+    let mut out = String::new();
+    if !tuples_only {
+        out.push_str(&result.columns.join(field_sep));
+        out.push('\n');
+    }
+
+    for row in &result.rows {
+        out.push_str(&row.join(field_sep));
+        out.push('\n');
+    }
+
+    if !tuples_only {
+        let row_count = result.rows.len();
+        out.push_str(&format!(
+            "({} {})\n",
+            row_count,
+            if row_count == 1 { "row" } else { "rows" }
+        ));
+    }
+
+    Ok(out)
+}
+
 pub fn estimate_table_width(result: &QueryResult, tuples_only: bool, border: u8) -> usize {
     if result.columns.is_empty() {
         return 0;
@@ -220,5 +254,25 @@ mod tests {
         assert_eq!(display_width(lines[2]), expected_w);
         assert_eq!(display_width(lines[3]), expected_w);
         assert_eq!(display_width(lines[4]), expected_w);
+    }
+
+    #[test]
+    fn test_format_unaligned() {
+        let result = QueryResult {
+            columns: vec!["id".to_string(), "name".to_string()],
+            rows: vec![
+                vec!["1".to_string(), "alice".to_string()],
+                vec!["2".to_string(), "bob".to_string()],
+            ],
+            command_tag: None,
+            rows_affected: Some(2),
+            duration: std::time::Duration::from_millis(1),
+        };
+
+        let out = format_unaligned(&result, false, "|").unwrap();
+        assert_eq!(out, "id|name\n1|alice\n2|bob\n(2 rows)\n");
+
+        let out_tuples = format_unaligned(&result, true, ",").unwrap();
+        assert_eq!(out_tuples, "1,alice\n2,bob\n");
     }
 }

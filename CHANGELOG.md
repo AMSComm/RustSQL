@@ -5,6 +5,14 @@ All notable changes to **RustSQL (`ruql`)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.0.12] - 2026-12-02
+
+### 🐛 CLI & Output Formatting Fixes
+
+- **Unaligned Output Mode (`-A` / `--no-align`)**: Added `-A` / `--no-align` CLI flag, `OutputFormat::Unaligned`, and `\pset format unaligned` support, using `field_sep` (default `|`) and respecting `-t` / `--tuples-only`.
+
+---
+
 ## [v0.0.11] - 2026-11-27
 
 ### 🐛 Formatting & Display Fixes

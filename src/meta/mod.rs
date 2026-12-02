@@ -887,6 +887,10 @@ pub fn handle_pset(opt: &str, val: Option<&str>, state: &mut AppState) {
                         state.format = OutputFormat::Expanded;
                         println!("Output format is expanded.");
                     }
+                    "unaligned" => {
+                        state.format = OutputFormat::Unaligned;
+                        println!("Output format is unaligned.");
+                    }
                     _ => {
                         state.format = OutputFormat::Aligned;
                         println!("Output format is aligned.");

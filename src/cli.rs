@@ -57,6 +57,10 @@ pub struct CliArgs {
     #[arg(short = 'x', long = "expanded")]
     pub expanded: bool,
 
+    /// Unaligned table output mode
+    #[arg(short = 'A', long = "no-align")]
+    pub no_align: bool,
+
     /// SSL connection mode: disable, prefer, require, verify-ca, verify-full
     #[arg(long = "sslmode")]
     pub sslmode: Option<String>,

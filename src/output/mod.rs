@@ -13,6 +13,7 @@ use tokio_postgres::{Client, Row, SimpleQueryMessage};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Aligned,
+    Unaligned,
     Expanded,
     Csv,
     Tsv,
@@ -95,6 +96,30 @@ impl QueryResult {
         expanded: ExpandedMode,
         output_file: Option<&str>,
     ) -> Result<()> {
+        self.display_target_with_sep(
+            format,
+            show_timing,
+            tuples_only,
+            border,
+            pager_mode,
+            expanded,
+            output_file,
+            "|",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn display_target_with_sep(
+        &self,
+        format: OutputFormat,
+        show_timing: bool,
+        tuples_only: bool,
+        border: u8,
+        pager_mode: PagerMode,
+        expanded: ExpandedMode,
+        output_file: Option<&str>,
+        field_sep: &str,
+    ) -> Result<()> {
         let is_expanded = match expanded {
             ExpandedMode::On => true,
             ExpandedMode::Auto => {
@@ -114,6 +139,7 @@ impl QueryResult {
         } else {
             match format {
                 OutputFormat::Aligned => table::format_table(self, tuples_only, border)?,
+                OutputFormat::Unaligned => table::format_unaligned(self, tuples_only, field_sep)?,
                 OutputFormat::Expanded => expanded::format_expanded(self)?,
                 OutputFormat::Csv => csv::format_csv(self, !tuples_only)?,
                 OutputFormat::Tsv => csv::format_tsv(self, !tuples_only)?,
@@ -424,7 +450,7 @@ pub async fn execute_and_display_query(
                         rows_affected: Some(rows_affected),
                         duration,
                     };
-                    res.display_target(
+                    res.display_target_with_sep(
                         state.format,
                         state.timing,
                         state.tuples_only,
@@ -432,6 +458,7 @@ pub async fn execute_and_display_query(
                         pager_mode,
                         state.expanded,
                         state.output_file.as_deref(),
+                        &state.field_sep,
                     )?;
                     returned_any_row = false;
                 } else if !state.quiet && !state.tuples_only {
@@ -444,7 +471,7 @@ pub async fn execute_and_display_query(
                             rows_affected: Some(0),
                             duration,
                         };
-                        res.display_target(
+                        res.display_target_with_sep(
                             state.format,
                             state.timing,
                             state.tuples_only,
@@ -452,6 +479,7 @@ pub async fn execute_and_display_query(
                             pager_mode,
                             state.expanded,
                             state.output_file.as_deref(),
+                            &state.field_sep,
                         )?;
                     } else if !cmd_tag.is_empty() {
                         if let Some(ref path) = state.output_file {
