@@ -14,26 +14,52 @@ fn test_redshift_dialect_queries() {
     assert!(db_v_sql.contains("shobj_description"));
     assert!(db_v_sql.contains("ILIKE 'analytics%'"));
 
-    // Schemas query uses svv_all_schemas and supports verbose
+    // Schemas query uses svv_all_schemas scoped to current_database() by default
     let schema_sql = dialect.list_schemas_query(None, false);
     assert!(schema_sql.contains("svv_all_schemas"));
     assert!(schema_sql.contains("schema_type"));
+    assert!(schema_sql.contains("s.database_name = current_database()"));
     let schema_v_sql = dialect.list_schemas_query(Some("spectrum*"), true);
+    assert!(schema_v_sql.contains("s.database_name = current_database()"));
     assert!(schema_v_sql.contains("ILIKE 'spectrum%'"));
     assert!(schema_v_sql.contains("Access privileges"));
     assert!(schema_v_sql.contains("Description"));
+    let ext_db_schema_sql = dialect.list_schemas_query(Some("xxx.*"), false);
+    assert!(ext_db_schema_sql.contains("s.database_name ILIKE 'xxx'"));
+    assert!(ext_db_schema_sql.contains("s.schema_name ILIKE '%'"));
+    assert!(!ext_db_schema_sql.contains("s.database_name = current_database()"));
 
-    // Tables & Relations queries use svv_all_tables and support verbose
+    // Tables & Relations queries use svv_all_tables scoped to current_database() by default
     let rel_sql = dialect.list_relations_query(None, false);
     assert!(rel_sql.contains("svv_all_tables"));
+    assert!(rel_sql.contains("t.database_name = current_database()"));
     assert!(rel_sql.contains("VIEW"));
     let tbl_sql = dialect.list_tables_query(None, false);
     assert!(tbl_sql.contains("svv_all_tables"));
+    assert!(tbl_sql.contains("t.database_name = current_database()"));
     assert!(tbl_sql.contains("EXTERNAL TABLE"));
     let tbl_v_sql = dialect.list_tables_query(Some("pub?.users*"), true);
+    assert!(tbl_v_sql.contains("t.database_name = current_database()"));
     assert!(tbl_v_sql.contains("obj_description"));
     assert!(tbl_v_sql.contains("ILIKE 'pub_'"));
     assert!(tbl_v_sql.contains("ILIKE 'users%'"));
+    let ext_db_tbl_sql = dialect.list_tables_query(Some("xxx.sales.*"), false);
+    assert!(ext_db_tbl_sql.contains("t.database_name ILIKE 'xxx'"));
+    assert!(ext_db_tbl_sql.contains("t.schema_name ILIKE 'sales'"));
+    assert!(ext_db_tbl_sql.contains("t.table_name ILIKE '%'"));
+    assert!(!ext_db_tbl_sql.contains("t.database_name = current_database()"));
+
+    // svv_all_columns helper scopes to current_database() unless explicit db is provided
+    let local_cols_sql = dialect
+        .describe_all_columns_query(None, Some("public"), "users")
+        .unwrap();
+    assert!(local_cols_sql.contains("database_name = current_database()"));
+    let cross_cols_sql = dialect
+        .describe_all_columns_query(Some("xxx"), Some("sales"), "orders")
+        .unwrap();
+    assert!(cross_cols_sql.contains("database_name ILIKE 'xxx'"));
+    assert!(cross_cols_sql.contains("schema_name ILIKE 'sales'"));
+    assert!(cross_cols_sql.contains("table_name ILIKE 'orders'"));
 
     // Functions query uses pg_proc_info
     let fn_sql = dialect.list_functions_query(None, false);

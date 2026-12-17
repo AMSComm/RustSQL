@@ -2,12 +2,12 @@ pub mod completer;
 pub mod highlighter;
 pub mod prompt;
 
-use crate::connection::DbConnection;
+use crate::connection::{DbConnection, NoticeSuppressionGuard};
 use crate::dialect::Dialect;
 use crate::error::Result;
 use crate::meta::{execute_meta_command, parse_meta_command, AppState};
 use colored::Colorize;
-use completer::{LoadRequest, SchemaLoader, SqlCompleter};
+use completer::{is_cross_db_blocked, LoadRequest, SchemaLoader, SqlCompleter};
 use highlighter::SqlHighlighter;
 use prompt::PromptBuilder;
 use rustyline::completion::{Completer, Pair};
@@ -99,8 +99,11 @@ pub async fn run_interactive_repl(
         notify: Arc::clone(&schema_notify),
     });
 
-    let (conn_watch_tx, conn_watch_rx) =
-        tokio::sync::watch::channel((Arc::clone(&conn.client), Arc::clone(&conn.dialect)));
+    let (conn_watch_tx, conn_watch_rx) = tokio::sync::watch::channel((
+        Arc::clone(&conn.client),
+        Arc::clone(&conn.dialect),
+        Arc::clone(&conn.suppress_notices),
+    ));
 
     let is_query_running = Arc::new(AtomicBool::new(false));
     let keepalive_enabled = Arc::new(AtomicBool::new(conn.config.keepalives));
@@ -136,30 +139,65 @@ pub async fn run_interactive_repl(
         });
     }
 
-    // Background lazy loader for non-default schemas and table columns
+    // Background lazy loader for non-default schemas, external databases, and table columns
     let bg_completer = completer.clone();
     let bg_notify = Arc::clone(&schema_notify);
     tokio::spawn(async move {
         while let Some(req) = schema_rx.recv().await {
-            let (client, dialect) = {
+            let (client, dialect, suppress_notices) = {
                 let guard = conn_watch_rx.borrow();
-                (Arc::clone(&guard.0), Arc::clone(&guard.1))
+                (
+                    Arc::clone(&guard.0),
+                    Arc::clone(&guard.1),
+                    Arc::clone(&guard.2),
+                )
             };
 
             match req {
+                LoadRequest::Database(db) => {
+                    let db_lower = db.trim().to_lowercase();
+                    let skip = bg_completer
+                        .cache
+                        .read()
+                        .map(|c| {
+                            c.catalog_access_denied
+                                || c.loaded_databases.contains(&db_lower)
+                                || is_cross_db_blocked(&c, &db)
+                        })
+                        .unwrap_or(true);
+                    if !skip && !client.is_closed() {
+                        let _notice_guard = NoticeSuppressionGuard::new(&suppress_notices);
+                        match fetch_database_schemas(&client, &*dialect, &db).await {
+                            Ok(schemas) => bg_completer.merge_database_schemas(&db, schemas),
+                            Err(true) => bg_completer.mark_database_denied(&db),
+                            Err(false) => bg_completer.mark_database_loaded(&db),
+                        }
+                    }
+                }
                 LoadRequest::Schema(schema) => {
                     let schema_lower = schema.trim().to_lowercase();
                     let skip = bg_completer
                         .cache
                         .read()
-                        .map(|c| c.catalog_access_denied || c.loaded_schemas.contains(&schema_lower))
+                        .map(|c| {
+                            c.catalog_access_denied
+                                || c.loaded_schemas.contains(&schema_lower)
+                                || is_cross_db_blocked(&c, &schema)
+                        })
                         .unwrap_or(true);
                     if !skip && !client.is_closed() {
+                        let _notice_guard = NoticeSuppressionGuard::new(&suppress_notices);
                         match fetch_schema_objects(&client, &*dialect, &schema, false).await {
                             Ok((tables, views, functions)) => {
                                 bg_completer.merge_schema_objects(&schema, tables, views, functions);
                             }
-                            Err(true) => bg_completer.mark_catalog_access_denied(),
+                            Err(true) => {
+                                if schema.contains('.') {
+                                    bg_completer.mark_schema_denied(&schema);
+                                } else {
+                                    bg_completer.mark_catalog_access_denied();
+                                }
+                            }
                             Err(false) => bg_completer.mark_schema_loaded(&schema),
                         }
                     }
@@ -169,12 +207,23 @@ pub async fn run_interactive_repl(
                     let skip = bg_completer
                         .cache
                         .read()
-                        .map(|c| c.catalog_access_denied || c.loaded_tables.contains(&table_lower))
+                        .map(|c| {
+                            c.catalog_access_denied
+                                || c.loaded_tables.contains(&table_lower)
+                                || is_cross_db_blocked(&c, &table)
+                        })
                         .unwrap_or(true);
                     if !skip && !client.is_closed() {
+                        let _notice_guard = NoticeSuppressionGuard::new(&suppress_notices);
                         match fetch_table_columns(&client, &*dialect, &table).await {
                             Ok(cols) => bg_completer.set_table_columns(&table, cols),
-                            Err(true) => bg_completer.mark_catalog_access_denied(),
+                            Err(true) => {
+                                if table.split('.').count() >= 3 {
+                                    bg_completer.mark_table_loaded(&table);
+                                } else {
+                                    bg_completer.mark_catalog_access_denied();
+                                }
+                            }
                             Err(false) => bg_completer.mark_table_loaded(&table),
                         }
                     }
@@ -280,6 +329,7 @@ pub async fn run_interactive_repl(
                                     let _ = conn_watch_tx.send((
                                         Arc::clone(&conn.client),
                                         Arc::clone(&conn.dialect),
+                                        Arc::clone(&conn.suppress_notices),
                                     ));
                                     preload_cache(&conn, &completer).await;
                                 }
@@ -341,6 +391,7 @@ pub async fn run_interactive_repl(
                     let _ = conn_watch_tx.send((
                         Arc::clone(&conn.client),
                         Arc::clone(&conn.dialect),
+                        Arc::clone(&conn.suppress_notices),
                     ));
                 } else {
                     completer.set_query_prefix(&query_buffer);
@@ -680,6 +731,7 @@ fn is_permission_error(err: &tokio_postgres::Error) -> bool {
 fn collect_schema_objects(
     rows: std::result::Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>,
     include_unqualified: bool,
+    qualifier_prefix: Option<&str>,
 ) -> std::result::Result<Vec<String>, bool> {
     match rows {
         Ok(rows) => {
@@ -691,7 +743,9 @@ fn collect_schema_objects(
                     if include_unqualified {
                         items.push(n.clone());
                     }
-                    if let Some(s) = schema {
+                    if let Some(prefix) = qualifier_prefix {
+                        items.push(format!("{}.{}", prefix, n));
+                    } else if let Some(s) = schema {
                         items.push(format!("{}.{}", s, n));
                     }
                 }
@@ -702,17 +756,49 @@ fn collect_schema_objects(
     }
 }
 
-/// Fetches column names for a single table (supports `schema.table` or `table`).
+/// Fetches schemas for a specific database (e.g. an external datashare database).
+/// Returns `Err(true)` if catalog access was denied by permissions.
+async fn fetch_database_schemas(
+    client: &tokio_postgres::Client,
+    dialect: &dyn Dialect,
+    db: &str,
+) -> std::result::Result<Vec<String>, bool> {
+    let pattern = format!("{}.*", db.trim().replace('\'', "''"));
+    let sql = dialect.list_schemas_query(Some(&pattern), false);
+    match client.query(&sql, &[]).await {
+        Ok(rows) => Ok(rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<_, String>(0).ok())
+            .collect()),
+        Err(e) => Err(is_permission_error(&e)),
+    }
+}
+
+/// Fetches column names for a single table (supports `db.schema.table`, `schema.table`, or `table`).
 /// Returns `Err(true)` if catalog access was denied by permissions.
 async fn fetch_table_columns(
     client: &tokio_postgres::Client,
     dialect: &dyn Dialect,
     table: &str,
 ) -> std::result::Result<Vec<String>, bool> {
-    let clean = table.trim().replace('\'', "''");
+    let clean = table.trim();
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() >= 3 {
+        if let Some(sql) = dialect.describe_all_columns_query(Some(parts[0]), Some(parts[1]), parts[2]) {
+            return match client.query(&sql, &[]).await {
+                Ok(rows) => Ok(rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<_, String>(0).ok())
+                    .collect()),
+                Err(e) => Err(is_permission_error(&e)),
+            };
+        }
+        return Ok(Vec::new());
+    }
+
     let (schema, tbl_name) = match clean.split_once('.') {
         Some((s, t)) => (Some(s), t),
-        None => (None, clean.as_str()),
+        None => (None, clean),
     };
 
     let sql = dialect.describe_table_query(schema, tbl_name, false);
@@ -740,10 +826,22 @@ async fn fetch_table_columns(
         }
     }
 
+    if cols.is_empty() {
+        if let Some(svv_sql) = dialect.describe_all_columns_query(None, schema, tbl_name) {
+            if let Ok(rows) = client.query(&svv_sql, &[]).await {
+                for r in rows {
+                    if let Ok(col) = r.try_get::<_, String>(0) {
+                        cols.push(col);
+                    }
+                }
+            }
+        }
+    }
+
     Ok(cols)
 }
 
-/// Fetches tables, views, and functions/procedures for a single schema.
+/// Fetches tables, views, and functions/procedures for a single schema (`schema` or `db.schema`).
 /// Returns `Err(true)` if catalog access was denied by permissions.
 async fn fetch_schema_objects(
     client: &tokio_postgres::Client,
@@ -751,19 +849,27 @@ async fn fetch_schema_objects(
     schema: &str,
     include_unqualified: bool,
 ) -> std::result::Result<(Vec<String>, Vec<String>, Vec<String>), bool> {
+    let is_cross_db = schema.contains('.');
     let pattern = format!("{}.*", schema.replace('\'', "''"));
     let tbl_sql = dialect.list_tables_query(Some(&pattern), false);
     let view_sql = dialect.list_views_query(Some(&pattern), false);
-    let fn_sql = dialect.list_functions_query(Some(&pattern), false);
 
-    let (res_tbl, res_view, res_fn) = tokio::join!(
-        client.query(&tbl_sql, &[]),
-        client.query(&view_sql, &[]),
-        client.query(&fn_sql, &[]),
-    );
+    let (res_tbl, res_view, res_fn) = if is_cross_db {
+        let (t, v) = tokio::join!(client.query(&tbl_sql, &[]), client.query(&view_sql, &[]));
+        (t, v, None)
+    } else {
+        let fn_sql = dialect.list_functions_query(Some(&pattern), false);
+        let (t, v, f) = tokio::join!(
+            client.query(&tbl_sql, &[]),
+            client.query(&view_sql, &[]),
+            client.query(&fn_sql, &[]),
+        );
+        (t, v, Some(f))
+    };
 
+    let prefix_override = if is_cross_db { Some(schema) } else { None };
     let mut perm_denied_count = 0;
-    let tables = match collect_schema_objects(res_tbl, include_unqualified) {
+    let tables = match collect_schema_objects(res_tbl, include_unqualified, prefix_override) {
         Ok(v) => v,
         Err(true) => {
             perm_denied_count += 1;
@@ -771,7 +877,7 @@ async fn fetch_schema_objects(
         }
         Err(false) => Vec::new(),
     };
-    let views = match collect_schema_objects(res_view, include_unqualified) {
+    let views = match collect_schema_objects(res_view, include_unqualified, prefix_override) {
         Ok(v) => v,
         Err(true) => {
             perm_denied_count += 1;
@@ -779,16 +885,19 @@ async fn fetch_schema_objects(
         }
         Err(false) => Vec::new(),
     };
-    let functions = match collect_schema_objects(res_fn, include_unqualified) {
-        Ok(v) => v,
-        Err(true) => {
-            perm_denied_count += 1;
-            Vec::new()
-        }
-        Err(false) => Vec::new(),
+    let functions = match res_fn {
+        Some(rf) => match collect_schema_objects(rf, include_unqualified, None) {
+            Ok(v) => v,
+            Err(true) => {
+                perm_denied_count += 1;
+                Vec::new()
+            }
+            Err(false) => Vec::new(),
+        },
+        None => Vec::new(),
     };
 
-    if perm_denied_count == 3 {
+    if perm_denied_count == if is_cross_db { 2 } else { 3 } {
         return Err(true);
     }
 
@@ -797,22 +906,33 @@ async fn fetch_schema_objects(
 
 pub async fn preload_cache(conn: &DbConnection, completer: &SqlCompleter) {
     completer.reset_cache();
+    let _notice_guard = conn.suppress_notices_guard();
 
-    // Determine default schema first; bail out silently if catalog access is denied.
-    let default_schema = match conn.client.query("SELECT current_schema();", &[]).await {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, Option<String>>(0).ok())
-            .flatten()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "public".to_string()),
-        Err(e) => {
-            if is_permission_error(&e) {
-                completer.mark_catalog_access_denied();
+    // Determine default schema and current database first; bail out silently if catalog access is denied.
+    let (default_schema, current_db) =
+        match conn.client.query("SELECT current_schema(), current_database();", &[]).await {
+            Ok(rows) => {
+                let row = rows.first();
+                let sch = row
+                    .and_then(|r| r.try_get::<_, Option<String>>(0).ok())
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "public".to_string());
+                let db = row
+                    .and_then(|r| r.try_get::<_, Option<String>>(1).ok())
+                    .flatten()
+                    .unwrap_or_default();
+                (sch, db)
             }
-            return;
-        }
-    };
+            Err(e) => {
+                if is_permission_error(&e) {
+                    completer.mark_catalog_access_denied();
+                }
+                return;
+            }
+        };
+
+    completer.set_current_database(&current_db);
 
     let schema_sql = conn.dialect.list_schemas_query(None, false);
     let db_sql = conn.dialect.list_databases_query(None, false);

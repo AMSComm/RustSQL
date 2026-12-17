@@ -33,6 +33,14 @@ pub trait Dialect: Send + Sync {
 
     fn describe_table_query(&self, schema: Option<&str>, table: &str, verbose: bool) -> String;
     fn describe_external_table_query(&self, schema: Option<&str>, table: &str) -> Option<String>;
+    fn describe_all_columns_query(
+        &self,
+        _database: Option<&str>,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Option<String> {
+        None
+    }
     fn list_external_tables_query(&self, pattern: Option<&str>) -> Option<String>;
     fn list_external_partitions_query(&self, schema: Option<&str>, table: &str) -> Option<String>;
     fn list_datashares_query(&self) -> Option<&'static str>;

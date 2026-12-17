@@ -321,10 +321,18 @@ pub async fn execute_meta_command(
             run_and_display_meta_query(conn, state, &sql).await?;
         }
         MetaCommand::ListSchemas(pattern, verbose) => {
+            let _guard = pattern
+                .as_deref()
+                .filter(|p| conn.dialect.has_external_support() && p.contains('.'))
+                .map(|_| conn.suppress_notices_guard());
             let sql = conn.dialect.list_schemas_query(pattern.as_deref(), verbose);
             run_and_display_meta_query(conn, state, &sql).await?;
         }
         MetaCommand::ListRelations(pattern, verbose) => {
+            let _guard = pattern
+                .as_deref()
+                .filter(|p| conn.dialect.has_external_support() && p.split('.').count() >= 3)
+                .map(|_| conn.suppress_notices_guard());
             let sql = conn.dialect.list_relations_query(pattern.as_deref(), verbose);
             match run_and_display_meta_query(conn, state, &sql).await {
                 Ok(_) => {}
@@ -336,6 +344,10 @@ pub async fn execute_meta_command(
             }
         }
         MetaCommand::ListTables(pattern, verbose) => {
+            let _guard = pattern
+                .as_deref()
+                .filter(|p| conn.dialect.has_external_support() && p.split('.').count() >= 3)
+                .map(|_| conn.suppress_notices_guard());
             let sql = conn.dialect.list_tables_query(pattern.as_deref(), verbose);
             match run_and_display_meta_query(conn, state, &sql).await {
                 Ok(_) => {}
@@ -347,10 +359,18 @@ pub async fn execute_meta_command(
             }
         }
         MetaCommand::ListViews(pattern, verbose) => {
+            let _guard = pattern
+                .as_deref()
+                .filter(|p| conn.dialect.has_external_support() && p.split('.').count() >= 3)
+                .map(|_| conn.suppress_notices_guard());
             let sql = conn.dialect.list_views_query(pattern.as_deref(), verbose);
             run_and_display_meta_query(conn, state, &sql).await?;
         }
         MetaCommand::ListMaterializedViews(pattern, verbose) => {
+            let _guard = pattern
+                .as_deref()
+                .filter(|p| conn.dialect.has_external_support() && p.split('.').count() >= 3)
+                .map(|_| conn.suppress_notices_guard());
             let sql = conn.dialect.list_materialized_views_query(pattern.as_deref(), verbose);
             run_and_display_meta_query(conn, state, &sql).await?;
         }
@@ -948,6 +968,42 @@ async fn describe_target(
     table: &str,
     verbose: bool,
 ) -> Result<()> {
+    // 0. Handle 3-part cross-database reference (db.schema.table) on Redshift
+    if let (Some(db), Some((sch, tbl))) = (schema, table.split_once('.')) {
+        if let Some(svv_sql) = conn.dialect.describe_all_columns_query(Some(db), Some(sch), tbl) {
+            let _notice_guard = conn.suppress_notices_guard();
+            if let Ok(rows) = conn.client.query(&svv_sql, &[]).await {
+                if !rows.is_empty() {
+                    if !state.tuples_only {
+                        let header = format!("Table \"{}.{}.{}\":", db, sch, tbl);
+                        if state.output_file.is_some() {
+                            write_describe_text(&format!("{}\n", header), state)?;
+                        } else {
+                            println!("{}", header.cyan().bold());
+                        }
+                    }
+                    let res = QueryResult::from_rows(&rows, Duration::from_millis(0), None, &state.null_str);
+                    res.display_target_with_sep(
+                        state.format,
+                        state.timing,
+                        state.tuples_only,
+                        state.border,
+                        PagerMode::Off,
+                        state.expanded,
+                        state.output_file.as_deref(),
+                        &state.field_sep,
+                    )?;
+                    return Ok(());
+                }
+            }
+            println!(
+                "{}",
+                format!("Did not find any relation named \"{}.{}.{}\".", db, sch, tbl).yellow()
+            );
+            return Ok(());
+        }
+    }
+
     let meta = fetch_relation_metadata(conn, schema, table, verbose).await;
 
     // 1. Try dialect describe table query
@@ -1095,49 +1151,19 @@ async fn describe_target(
             }
         }
 
-        // Also check svv_all_columns for Redshift (unifies local, view, external)
-        let tbl_esc = escape_sql_literal(table);
-        let svv_sql = match schema {
-            Some(s) => {
-                let sch_esc = escape_sql_literal(s);
-                format!(
-                    "SELECT \
-                        column_name AS \"Column\", \
-                        data_type AS \"Type\", \
-                        CASE WHEN is_nullable = 'NO' THEN 'not null' ELSE '' END AS \"Nullable\", \
-                        COALESCE(column_default, '') AS \"Default\" \
-                     FROM svv_all_columns \
-                     WHERE (table_name = lower('{}') OR table_name = '{}' OR table_name ILIKE '{}') \
-                       AND (schema_name = lower('{}') OR schema_name = '{}' OR schema_name ILIKE '{}') \
-                     ORDER BY ordinal_position;",
-                    tbl_esc, tbl_esc, tbl_esc, sch_esc, sch_esc, sch_esc
-                )
-            }
-            None => format!(
-                "SELECT \
-                    schema_name AS \"Schema\", \
-                    column_name AS \"Column\", \
-                    data_type AS \"Type\", \
-                    CASE WHEN is_nullable = 'NO' THEN 'not null' ELSE '' END AS \"Nullable\", \
-                    COALESCE(column_default, '') AS \"Default\" \
-                 FROM svv_all_columns \
-                 WHERE (table_name = lower('{}') OR table_name = '{}' OR table_name ILIKE '{}') \
-                   AND schema_name NOT IN ('pg_catalog', 'information_schema') \
-                   AND schema_name NOT LIKE 'pg_temp_%' \
-                 ORDER BY schema_name, ordinal_position;",
-                tbl_esc, tbl_esc, tbl_esc
-            ),
-        };
-        if let Ok(rows) = conn.client.query(&svv_sql, &[]).await {
-            if !rows.is_empty() {
-                let full_name = match schema {
-                    Some(s) => format!("{}.{}", s, table),
-                    None => table.to_string(),
-                };
-                println!("{}", format!("Table \"{}\":", full_name).cyan().bold());
-                let res = QueryResult::from_rows(&rows, Duration::from_millis(0), None, &state.null_str);
-                res.display_target_with_sep(state.format, state.timing, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref(), &state.field_sep)?;
-                return Ok(());
+        // Also check svv_all_columns for Redshift (unifies local, view, external in current DB)
+        if let Some(svv_sql) = conn.dialect.describe_all_columns_query(None, schema, table) {
+            if let Ok(rows) = conn.client.query(&svv_sql, &[]).await {
+                if !rows.is_empty() {
+                    let full_name = match schema {
+                        Some(s) => format!("{}.{}", s, table),
+                        None => table.to_string(),
+                    };
+                    println!("{}", format!("Table \"{}\":", full_name).cyan().bold());
+                    let res = QueryResult::from_rows(&rows, Duration::from_millis(0), None, &state.null_str);
+                    res.display_target_with_sep(state.format, state.timing, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref(), &state.field_sep)?;
+                    return Ok(());
+                }
             }
         }
     }

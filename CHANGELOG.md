@@ -5,6 +5,16 @@ All notable changes to **RustSQL (`ruql`)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.0.14] - 2026-12-18
+
+### 🐛 Redshift Datashare & Cross-Database Lazy Introspection
+
+- **Scope Default Catalog Introspection to `current_database()`**: `RedshiftDialect` queries against `svv_all_schemas`, `svv_all_tables`, and `svv_all_columns` now filter by `database_name = current_database()` by default during `preload_cache` and `\dn` / `\dt` / `\dv` / `\dm` / `\d`, preventing Redshift from emitting `WARNING: Failed to get redshift schemas/tables from database <db>` for external datashare databases on connect or local inspection.
+- **Lazy Cross-Database Completion & 3-Part Describe**: Added on-demand lazy loading for cross-database references (`db.`, `db.schema.`, `db.schema.table`) in SQL autocomplete and `\dn` / `\dt` / `\d` meta-commands, querying remote databases only when explicitly referenced.
+- **Silent Metadata Prefetch & Permission Isolation**: Added `NoticeSuppressionGuard` to suppress background catalog warnings during preload and autocomplete prefetch while keeping normal SQL query error and warning output intact. Cross-database permission denials are isolated per database/schema so denied external databases are never retried and local autocomplete stays active.
+
+---
+
 ## [v0.0.13] - 2026-12-17
 
 ### 🐛 `psql` Meta-Command Parity & Formatting Fixes

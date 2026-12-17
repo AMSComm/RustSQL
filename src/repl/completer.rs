@@ -11,10 +11,16 @@ pub struct CompletionCache {
     pub views: Vec<String>,
     pub functions: Vec<String>,
     pub databases: Vec<String>,
+    pub current_database: String,
+    pub db_schemas: HashMap<String, Vec<String>>,
     pub columns: Vec<String>,
     pub table_columns: HashMap<String, Vec<String>>,
+    pub loaded_databases: HashSet<String>,
+    pub denied_databases: HashSet<String>,
     pub loaded_schemas: HashSet<String>,
+    pub denied_schemas: HashSet<String>,
     pub loaded_tables: HashSet<String>,
+    pub pending_databases: HashSet<String>,
     pub pending_schemas: HashSet<String>,
     pub pending_tables: HashSet<String>,
     pub catalog_access_denied: bool,
@@ -22,6 +28,7 @@ pub struct CompletionCache {
 
 #[derive(Clone, Debug)]
 pub enum LoadRequest {
+    Database(String),
     Schema(String),
     Table(String),
 }
@@ -155,6 +162,76 @@ impl SqlCompleter {
         }
     }
 
+    pub fn set_current_database(&self, db: &str) {
+        if let Ok(mut c) = self.cache.write() {
+            c.current_database = db.trim().to_string();
+        }
+    }
+
+    pub fn is_other_database(&self, name: &str) -> bool {
+        self.cache
+            .read()
+            .map(|c| is_other_database_cache(&c, name))
+            .unwrap_or(false)
+    }
+
+    pub fn merge_database_schemas(&self, db: &str, mut schemas: Vec<String>) {
+        if let Ok(mut c) = self.cache.write() {
+            let key = db.trim().to_lowercase();
+            schemas.sort();
+            schemas.dedup();
+            c.db_schemas.insert(key.clone(), schemas);
+            c.loaded_databases.insert(key.clone());
+            c.pending_databases.remove(&key);
+        }
+    }
+
+    pub fn mark_database_loaded(&self, db: &str) {
+        if let Ok(mut c) = self.cache.write() {
+            let key = db.trim().to_lowercase();
+            c.loaded_databases.insert(key.clone());
+            c.pending_databases.remove(&key);
+        }
+    }
+
+    pub fn mark_database_denied(&self, db: &str) {
+        if let Ok(mut c) = self.cache.write() {
+            let key = db.trim().to_lowercase();
+            c.db_schemas.remove(&key);
+            c.denied_databases.insert(key.clone());
+            c.loaded_databases.insert(key.clone());
+            c.pending_databases.remove(&key);
+        }
+    }
+
+    pub fn mark_schema_denied(&self, schema: &str) {
+        if let Ok(mut c) = self.cache.write() {
+            let key = schema.trim().to_lowercase();
+            c.denied_schemas.insert(key.clone());
+            c.loaded_schemas.insert(key.clone());
+            c.pending_schemas.remove(&key);
+        }
+    }
+
+    fn qualified_db_schemas(&self, db: &str, trailing_dot: bool) -> Vec<String> {
+        let key = db.trim().to_lowercase();
+        let mut out = Vec::new();
+        if let Ok(c) = self.cache.read() {
+            if let Some(schemas) = c.db_schemas.get(&key) {
+                for sch in schemas {
+                    if trailing_dot {
+                        out.push(format!("{}.{}.", db, sch));
+                    } else {
+                        out.push(format!("{}.{}", db, sch));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     pub fn set_functions(&self, functions: Vec<String>) {
         if let Ok(mut c) = self.cache.write() {
             c.functions = functions;
@@ -237,31 +314,75 @@ impl SqlCompleter {
             }
         };
 
-        // 1. Prefetch any `schema.` qualifier typed or pasted outside quotes
+        // 1. Prefetch any `schema.`, `db.`, or `db.schema.` qualifier typed or pasted outside quotes
         for qualifier in extract_dot_qualifiers(&full_input) {
             let q_lower = qualifier.to_lowercase();
-            let should_fetch = self
-                .cache
-                .write()
-                .map(|mut c| {
-                    if c.catalog_access_denied
-                        || c.loaded_schemas.contains(&q_lower)
-                        || c.pending_schemas.contains(&q_lower)
-                    {
-                        return false;
-                    }
-                    let is_known_schema = c.schemas.is_empty()
-                        || c.schemas.iter().any(|s| s.eq_ignore_ascii_case(&qualifier));
-                    if is_known_schema {
+            if let Some((db, _sch)) = qualifier.split_once('.') {
+                let should_fetch = self
+                    .cache
+                    .write()
+                    .map(|mut c| {
+                        if c.catalog_access_denied
+                            || c.loaded_schemas.contains(&q_lower)
+                            || c.pending_schemas.contains(&q_lower)
+                            || !is_other_database_cache(&c, db)
+                            || is_cross_db_blocked(&c, &qualifier)
+                        {
+                            return false;
+                        }
                         c.pending_schemas.insert(q_lower);
                         true
-                    } else {
-                        false
+                    })
+                    .unwrap_or(false);
+                if should_fetch {
+                    let _ = loader.tx.send(LoadRequest::Schema(qualifier));
+                }
+            } else {
+                enum TargetReq {
+                    None,
+                    Db,
+                    Schema,
+                }
+                let req_kind = self
+                    .cache
+                    .write()
+                    .map(|mut c| {
+                        if c.catalog_access_denied {
+                            return TargetReq::None;
+                        }
+                        if is_other_database_cache(&c, &qualifier) {
+                            if c.loaded_databases.contains(&q_lower)
+                                || c.pending_databases.contains(&q_lower)
+                            {
+                                return TargetReq::None;
+                            }
+                            c.pending_databases.insert(q_lower);
+                            return TargetReq::Db;
+                        }
+                        if c.loaded_schemas.contains(&q_lower)
+                            || c.pending_schemas.contains(&q_lower)
+                        {
+                            return TargetReq::None;
+                        }
+                        let is_known_schema = c.schemas.is_empty()
+                            || c.schemas.iter().any(|s| s.eq_ignore_ascii_case(&qualifier));
+                        if is_known_schema {
+                            c.pending_schemas.insert(q_lower);
+                            TargetReq::Schema
+                        } else {
+                            TargetReq::None
+                        }
+                    })
+                    .unwrap_or(TargetReq::None);
+                match req_kind {
+                    TargetReq::Db => {
+                        let _ = loader.tx.send(LoadRequest::Database(qualifier));
                     }
-                })
-                .unwrap_or(false);
-            if should_fetch {
-                let _ = loader.tx.send(LoadRequest::Schema(qualifier));
+                    TargetReq::Schema => {
+                        let _ = loader.tx.send(LoadRequest::Schema(qualifier));
+                    }
+                    TargetReq::None => {}
+                }
             }
         }
 
@@ -275,6 +396,7 @@ impl SqlCompleter {
                     if c.catalog_access_denied
                         || c.loaded_tables.contains(&t_lower)
                         || c.pending_tables.contains(&t_lower)
+                        || is_cross_db_blocked(&c, &tbl)
                     {
                         return false;
                     }
@@ -320,6 +442,30 @@ impl SqlCompleter {
         }
     }
 
+    fn ensure_database_loaded(&self, db: &str) {
+        let db_lower = db.trim().to_lowercase();
+        if db_lower.is_empty() {
+            return;
+        }
+
+        let should_load = self
+            .cache
+            .read()
+            .map(|c| {
+                !c.catalog_access_denied
+                    && is_other_database_cache(&c, db)
+                    && !c.loaded_databases.contains(&db_lower)
+                    && !c.denied_databases.contains(&db_lower)
+            })
+            .unwrap_or(false);
+
+        if should_load {
+            self.wait_for_load(LoadRequest::Database(db.to_string()), |c| {
+                c.loaded_databases.contains(&db_lower)
+            });
+        }
+    }
+
     fn ensure_schema_loaded(&self, schema: &str) {
         let schema_lower = schema.trim().to_lowercase();
         if schema_lower.is_empty() {
@@ -329,7 +475,11 @@ impl SqlCompleter {
         let should_load = self
             .cache
             .read()
-            .map(|c| !c.catalog_access_denied && !c.loaded_schemas.contains(&schema_lower))
+            .map(|c| {
+                !c.catalog_access_denied
+                    && !c.loaded_schemas.contains(&schema_lower)
+                    && !is_cross_db_blocked(&c, schema)
+            })
             .unwrap_or(false);
 
         if should_load {
@@ -348,7 +498,11 @@ impl SqlCompleter {
         let should_load = self
             .cache
             .read()
-            .map(|c| !c.catalog_access_denied && !c.loaded_tables.contains(&table_lower))
+            .map(|c| {
+                !c.catalog_access_denied
+                    && !c.loaded_tables.contains(&table_lower)
+                    && !is_cross_db_blocked(&c, table)
+            })
             .unwrap_or(false);
 
         if should_load {
@@ -464,12 +618,28 @@ impl SqlCompleter {
                     (arg_start, filter_candidates(&dbs, arg_trimmed, true))
                 }
                 "\\dn" | "\\dn+" => {
+                    if let Some((db, _)) = arg_trimmed.split_once('.') {
+                        if self.is_other_database(db) {
+                            self.ensure_database_loaded(db);
+                            let candidates = self.qualified_db_schemas(db, false);
+                            return (arg_start, filter_candidates(&candidates, arg_trimmed, true));
+                        }
+                    }
                     let schemas = self.cache.read().map(|c| c.schemas.clone()).unwrap_or_default();
                     (arg_start, filter_candidates(&schemas, arg_trimmed, true))
                 }
                 "\\d" | "\\d+" | "\\dt" | "\\dt+" | "\\dv" | "\\dv+" | "\\dm" | "\\dm+" | "\\di" | "\\di+" | "\\ds" | "\\ds+" | "\\dex" | "\\dep" | "\\dp" | "\\z" => {
-                    if let Some((schema, _)) = arg_trimmed.split_once('.') {
-                        self.ensure_schema_loaded(schema);
+                    if arg_trimmed.matches('.').count() >= 2 {
+                        if let Some((db_schema, _)) = arg_trimmed.rsplit_once('.') {
+                            self.ensure_schema_loaded(db_schema);
+                        }
+                    } else if let Some((first, _)) = arg_trimmed.split_once('.') {
+                        if self.is_other_database(first) {
+                            self.ensure_database_loaded(first);
+                            let candidates = self.qualified_db_schemas(first, true);
+                            return (arg_start, filter_candidates(&candidates, arg_trimmed, false));
+                        }
+                        self.ensure_schema_loaded(first);
                     }
                     let mut candidates = Vec::new();
                     if let Ok(c) = self.cache.read() {
@@ -479,7 +649,17 @@ impl SqlCompleter {
                     }
                     candidates.sort();
                     candidates.dedup();
-                    (arg_start, filter_candidates(&candidates, arg_trimmed, true))
+                    let mut pairs = filter_candidates(&candidates, arg_trimmed, true);
+                    if !arg_trimmed.contains('.') {
+                        if let Ok(c) = self.cache.read() {
+                            let dbs: Vec<String> = other_databases_from_cache(&c)
+                                .into_iter()
+                                .map(|d| format!("{}.", d))
+                                .collect();
+                            pairs.extend(filter_candidates(&dbs, arg_trimmed, false));
+                        }
+                    }
+                    (arg_start, pairs)
                 }
                 "\\df" | "\\df+" | "\\sf" | "\\sf+" => {
                     if let Some((schema, _)) = arg_trimmed.split_once('.') {
@@ -559,8 +739,8 @@ impl SqlCompleter {
         };
         let table_refs = extract_table_refs(&full_sql);
 
-        // Case A: Dot-qualified completion (e.g. "u.col", "users.col", or "public.users")
-        if let Some((qualifier, _obj_prefix)) = word.split_once('.') {
+        // Case A: Dot-qualified completion (e.g. "u.col", "users.col", "public.users", "db.schema", "db.schema.table")
+        if let Some((qualifier, _obj_prefix)) = word.rsplit_once('.') {
             // Check if qualifier matches a table alias or table name in FROM/JOIN/UPDATE
             let matched_table = table_refs.iter().find_map(|(tbl, alias)| {
                 if alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(qualifier)) {
@@ -590,6 +770,37 @@ impl SqlCompleter {
                 if !candidates.is_empty() {
                     return (word_start, filter_candidates(&candidates, word, true));
                 }
+            }
+
+            // Cross-database 3-part completion: `db.schema.<table>`
+            if let Some((db, _)) = qualifier.split_once('.') {
+                if self.is_other_database(db) {
+                    self.ensure_schema_loaded(qualifier);
+                    let mut candidates = Vec::new();
+                    let prefix_dot = format!("{}.", qualifier.to_lowercase());
+                    if let Ok(c) = self.cache.read() {
+                        for t in &c.tables {
+                            if t.to_lowercase().starts_with(&prefix_dot) {
+                                candidates.push(t.clone());
+                            }
+                        }
+                        for v in &c.views {
+                            if v.to_lowercase().starts_with(&prefix_dot) {
+                                candidates.push(v.clone());
+                            }
+                        }
+                    }
+                    candidates.sort();
+                    candidates.dedup();
+                    return (word_start, filter_candidates(&candidates, word, true));
+                }
+            }
+
+            // Cross-database 2-part completion: `db.<schema>.`
+            if !qualifier.contains('.') && self.is_other_database(qualifier) {
+                self.ensure_database_loaded(qualifier);
+                let candidates = self.qualified_db_schemas(qualifier, true);
+                return (word_start, filter_candidates(&candidates, word, false));
             }
 
             self.ensure_schema_loaded(qualifier);
@@ -645,14 +856,24 @@ impl SqlCompleter {
                     }
                     Some("FROM") | Some("JOIN") => {
                         let mut candidates = Vec::new();
+                        let mut db_candidates = Vec::new();
                         if let Ok(c) = self.cache.read() {
                             candidates.extend(c.tables.clone());
                             candidates.extend(c.views.clone());
                             candidates.extend(c.schemas.clone());
+                            db_candidates.extend(
+                                other_databases_from_cache(&c)
+                                    .into_iter()
+                                    .map(|d| format!("{}.", d)),
+                            );
                         }
                         candidates.sort();
                         candidates.dedup();
-                        return (prefix.len(), filter_candidates(&candidates, "", true));
+                        let mut pairs = filter_candidates(&candidates, "", true);
+                        db_candidates.sort();
+                        db_candidates.dedup();
+                        pairs.extend(filter_candidates(&db_candidates, "", false));
+                        return (prefix.len(), pairs);
                     }
                     _ => {}
                 }
@@ -661,14 +882,24 @@ impl SqlCompleter {
             match prev_keyword.as_str() {
                 "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" => {
                     let mut candidates = Vec::new();
+                    let mut db_candidates = Vec::new();
                     if let Ok(c) = self.cache.read() {
                         candidates.extend(c.tables.clone());
                         candidates.extend(c.views.clone());
                         candidates.extend(c.schemas.clone());
+                        db_candidates.extend(
+                            other_databases_from_cache(&c)
+                                .into_iter()
+                                .map(|d| format!("{}.", d)),
+                        );
                     }
                     candidates.sort();
                     candidates.dedup();
-                    return (prefix.len(), filter_candidates(&candidates, "", true));
+                    let mut pairs = filter_candidates(&candidates, "", true);
+                    db_candidates.sort();
+                    db_candidates.dedup();
+                    pairs.extend(filter_candidates(&db_candidates, "", false));
+                    return (prefix.len(), pairs);
                 }
                 "SELECT" => {
                     self.ensure_tables_loaded(&table_refs);
@@ -809,6 +1040,14 @@ impl SqlCompleter {
                     });
                 }
             }
+            for db in other_databases_from_cache(&c) {
+                if db.to_lowercase().starts_with(&word_lower) {
+                    matches.push(Pair {
+                        display: format!("{}.", db),
+                        replacement: format!("{}.", db),
+                    });
+                }
+            }
             for col in self.columns_for_tables(&table_refs) {
                 if col.to_lowercase().starts_with(&word_lower) {
                     matches.push(Pair {
@@ -859,7 +1098,7 @@ fn extract_dot_qualifiers(sql: &str) -> Vec<String> {
             let mut start = i;
             while start > 0 {
                 let b = bytes[start - 1];
-                if b.is_ascii_alphanumeric() || b == b'_' {
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
                     start -= 1;
                 } else {
                     break;
@@ -867,7 +1106,12 @@ fn extract_dot_qualifiers(sql: &str) -> Vec<String> {
             }
             if start < i {
                 let q = &sql[start..i];
-                if !qualifiers.iter().any(|existing: &String| existing.eq_ignore_ascii_case(q)) {
+                if !q.starts_with('.')
+                    && !q.ends_with('.')
+                    && !q.contains("..")
+                    && !q.chars().all(|c| c.is_ascii_digit())
+                    && !qualifiers.iter().any(|existing: &String| existing.eq_ignore_ascii_case(q))
+                {
                     qualifiers.push(q.to_string());
                 }
             }
@@ -952,6 +1196,49 @@ fn extract_table_refs(sql: &str) -> Vec<(String, Option<String>)> {
         i += 1;
     }
     refs
+}
+
+pub fn is_cross_db_blocked(c: &CompletionCache, target: &str) -> bool {
+    let mut parts = target.trim().split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let db_lower = first.trim().to_lowercase();
+    let Some(second) = parts.next() else {
+        return c.denied_databases.contains(&db_lower);
+    };
+    if !is_other_database_cache(c, first) {
+        return false;
+    }
+    if c.denied_databases.contains(&db_lower) {
+        return true;
+    }
+    if let Some(schemas) = c.db_schemas.get(&db_lower) {
+        if !schemas.iter().any(|s| s.eq_ignore_ascii_case(second)) {
+            return true;
+        }
+    } else if c.loaded_databases.contains(&db_lower) {
+        return true;
+    }
+    let db_sch_lower = format!("{}.{}", db_lower, second.trim().to_lowercase());
+    c.denied_schemas.contains(&db_sch_lower)
+}
+
+fn is_other_database_cache(c: &CompletionCache, name: &str) -> bool {
+    !c.current_database.eq_ignore_ascii_case(name)
+        && c.databases.iter().any(|d| d.eq_ignore_ascii_case(name))
+        && !c.schemas.iter().any(|s| s.eq_ignore_ascii_case(name))
+}
+
+fn other_databases_from_cache(c: &CompletionCache) -> Vec<String> {
+    c.databases
+        .iter()
+        .filter(|d| {
+            !c.current_database.eq_ignore_ascii_case(d)
+                && !c.schemas.iter().any(|s| s.eq_ignore_ascii_case(d))
+        })
+        .cloned()
+        .collect()
 }
 
 fn filter_candidates(list: &[String], prefix: &str, append_space: bool) -> Vec<Pair> {

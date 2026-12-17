@@ -3,6 +3,7 @@ use crate::dialect::{create_dialect, Dialect, EngineDialect};
 use crate::error::{format_notice, Result, RsqlError};
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 use tokio_postgres::{Client, NoTls};
@@ -32,7 +33,25 @@ pub fn handle_notification(notif: &tokio_postgres::Notification) {
     );
 }
 
-pub fn spawn_connection<S, T>(mut conn: tokio_postgres::Connection<S, T>)
+pub struct NoticeSuppressionGuard(Arc<AtomicUsize>);
+
+impl NoticeSuppressionGuard {
+    pub fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for NoticeSuppressionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn spawn_connection<S, T>(
+    mut conn: tokio_postgres::Connection<S, T>,
+    suppress_notices: Arc<AtomicUsize>,
+)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -42,7 +61,9 @@ where
             while let Poll::Ready(msg) = conn.poll_message(cx)? {
                 match msg {
                     Some(tokio_postgres::AsyncMessage::Notice(db_err)) => {
-                        handle_notice(&db_err);
+                        if suppress_notices.load(Ordering::Acquire) == 0 {
+                            handle_notice(&db_err);
+                        }
                     }
                     Some(tokio_postgres::AsyncMessage::Notification(notif)) => {
                         handle_notification(&notif);
@@ -95,6 +116,7 @@ pub struct DbConnection {
     pub server_version: String,
     pub is_superuser: bool,
     pub is_ssl: bool,
+    pub suppress_notices: Arc<AtomicUsize>,
 }
 
 enum ConnectResult<S> {
@@ -265,6 +287,10 @@ impl DbConnection {
         self.client.is_closed()
     }
 
+    pub fn suppress_notices_guard(&self) -> NoticeSuppressionGuard {
+        NoticeSuppressionGuard::new(&self.suppress_notices)
+    }
+
     pub async fn reconnect(&mut self) -> Result<()> {
         let new_conn = Self::connect(self.config.clone()).await?;
         self.client = new_conn.client;
@@ -273,6 +299,7 @@ impl DbConnection {
         self.server_version = new_conn.server_version;
         self.is_superuser = new_conn.is_superuser;
         self.is_ssl = new_conn.is_ssl;
+        self.suppress_notices = new_conn.suppress_notices;
         Ok(())
     }
 
@@ -326,13 +353,14 @@ impl DbConnection {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(20);
         let timeout_dur = std::time::Duration::from_secs(timeout_secs);
+        let suppress_notices = Arc::new(AtomicUsize::new(0));
 
         let (client, version_str, is_ssl) = match config.ssl_mode {
             SslMode::Disable => {
                 match do_connect(&pg_config, NoTls, timeout_dur).await {
                     ConnectResult::Ok(boxed) => {
                         let (client, conn) = *boxed;
-                        spawn_connection(conn);
+                        spawn_connection(conn, Arc::clone(&suppress_notices));
                         let v = query_version_string(&client).await?;
                         (client, v, false)
                     }
@@ -356,7 +384,7 @@ impl DbConnection {
                 match do_connect(&pg_config, connector, timeout_dur).await {
                     ConnectResult::Ok(boxed) => {
                         let (client, conn) = *boxed;
-                        spawn_connection(conn);
+                        spawn_connection(conn, Arc::clone(&suppress_notices));
                         let v = query_version_string(&client).await?;
                         (client, v, true)
                     }
@@ -380,7 +408,7 @@ impl DbConnection {
                 match do_connect(&pg_config, connector, timeout_dur).await {
                     ConnectResult::Ok(boxed) => {
                         let (client, conn) = *boxed;
-                        spawn_connection(conn);
+                        spawn_connection(conn, Arc::clone(&suppress_notices));
                         let v = query_version_string(&client).await?;
                         (client, v, true)
                     }
@@ -404,7 +432,7 @@ impl DbConnection {
                         match do_connect(&pg_config, NoTls, timeout_dur).await {
                             ConnectResult::Ok(boxed) => {
                                 let (client, conn) = *boxed;
-                                spawn_connection(conn);
+                                spawn_connection(conn, Arc::clone(&suppress_notices));
                                 let v = query_version_string(&client).await?;
                                 (client, v, false)
                             }
@@ -429,7 +457,7 @@ impl DbConnection {
                 match do_connect(&pg_config, NoTls, timeout_dur).await {
                     ConnectResult::Ok(boxed) => {
                         let (client, conn) = *boxed;
-                        spawn_connection(conn);
+                        spawn_connection(conn, Arc::clone(&suppress_notices));
                         let v = query_version_string(&client).await?;
                         (client, v, false)
                     }
@@ -451,7 +479,7 @@ impl DbConnection {
                         match do_connect(&pg_config, connector, timeout_dur).await {
                             ConnectResult::Ok(boxed) => {
                                 let (client, conn) = *boxed;
-                                spawn_connection(conn);
+                                spawn_connection(conn, Arc::clone(&suppress_notices));
                                 let v = query_version_string(&client).await?;
                                 (client, v, true)
                             }
@@ -479,7 +507,7 @@ impl DbConnection {
         let dialect = create_dialect(&engine);
         let is_superuser = check_superuser(&client).await.unwrap_or(false);
 
-                Ok(DbConnection {
+        Ok(DbConnection {
             client: Arc::new(client),
             dialect: Arc::from(dialect),
             engine,
@@ -487,6 +515,7 @@ impl DbConnection {
             server_version: version_str,
             is_superuser,
             is_ssl,
+            suppress_notices,
         })
     }
 }
@@ -595,5 +624,21 @@ mod tests {
             msg,
             "Asynchronous notification \"my_channel\" with payload \"hello world\" received from server process with PID 12345."
         );
+    }
+
+    #[test]
+    fn test_notice_suppression_guard_restores_count() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        {
+            let _g1 = NoticeSuppressionGuard::new(&counter);
+            assert_eq!(counter.load(Ordering::Acquire), 1);
+            {
+                let _g2 = NoticeSuppressionGuard::new(&counter);
+                assert_eq!(counter.load(Ordering::Acquire), 2);
+            }
+            assert_eq!(counter.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }

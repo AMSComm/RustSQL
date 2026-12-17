@@ -52,7 +52,8 @@ impl Dialect for RedshiftDialect {
                 pg_catalog.array_to_string(n.nspacl, E'\\n') AS \"Access privileges\", \
                 pg_catalog.obj_description(n.oid, 'pg_namespace') AS \"Description\" \
              FROM svv_all_schemas s \
-             LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name \
+             LEFT JOIN pg_catalog.pg_namespace n \
+               ON s.database_name = current_database() AND n.nspname = s.schema_name \
              WHERE s.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
                AND s.schema_name NOT LIKE 'pg_temp_%'"
         } else {
@@ -67,13 +68,23 @@ impl Dialect for RedshiftDialect {
         };
 
         if let Some(p) = pattern {
-            format!(
-                "{} AND s.schema_name ILIKE '{}' ORDER BY s.schema_type, s.schema_name;",
-                base,
-                pattern_to_like(p)
-            )
+            let pat = pattern_to_like(p);
+            if let Some((db_pat, schema_pat)) = pat.split_once('.') {
+                format!(
+                    "{} AND s.database_name ILIKE '{}' AND s.schema_name ILIKE '{}' ORDER BY s.schema_type, s.schema_name;",
+                    base, db_pat, schema_pat
+                )
+            } else {
+                format!(
+                    "{} AND s.database_name = current_database() AND s.schema_name ILIKE '{}' ORDER BY s.schema_type, s.schema_name;",
+                    base, pat
+                )
+            }
         } else {
-            format!("{} ORDER BY s.schema_type, s.schema_name;", base)
+            format!(
+                "{} AND s.database_name = current_database() ORDER BY s.schema_type, s.schema_name;",
+                base
+            )
         }
     }
 
@@ -391,6 +402,53 @@ impl Dialect for RedshiftDialect {
         Some(q)
     }
 
+    fn describe_all_columns_query(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Option<String> {
+        let tbl_esc = escape_sql_literal(table);
+        let db_filter = match database {
+            Some(db) => format!("database_name ILIKE '{}'", escape_sql_literal(db)),
+            None => "database_name = current_database()".to_string(),
+        };
+        let q = match schema {
+            Some(s) => {
+                let sch_esc = escape_sql_literal(s);
+                format!(
+                    "SELECT \
+                        column_name AS \"Column\", \
+                        data_type AS \"Type\", \
+                        CASE WHEN is_nullable = 'NO' THEN 'not null' ELSE '' END AS \"Nullable\", \
+                        COALESCE(column_default, '') AS \"Default\" \
+                     FROM svv_all_columns \
+                     WHERE {} \
+                       AND (table_name = lower('{}') OR table_name = '{}' OR table_name ILIKE '{}') \
+                       AND (schema_name = lower('{}') OR schema_name = '{}' OR schema_name ILIKE '{}') \
+                     ORDER BY ordinal_position;",
+                    db_filter, tbl_esc, tbl_esc, tbl_esc, sch_esc, sch_esc, sch_esc
+                )
+            }
+            None => format!(
+                "SELECT \
+                    schema_name AS \"Schema\", \
+                    column_name AS \"Column\", \
+                    data_type AS \"Type\", \
+                    CASE WHEN is_nullable = 'NO' THEN 'not null' ELSE '' END AS \"Nullable\", \
+                    COALESCE(column_default, '') AS \"Default\" \
+                 FROM svv_all_columns \
+                 WHERE {} \
+                   AND (table_name = lower('{}') OR table_name = '{}' OR table_name ILIKE '{}') \
+                   AND schema_name NOT IN ('pg_catalog', 'information_schema') \
+                   AND schema_name NOT LIKE 'pg_temp_%' \
+                 ORDER BY schema_name, ordinal_position;",
+                db_filter, tbl_esc, tbl_esc, tbl_esc
+            ),
+        };
+        Some(q)
+    }
+
     fn list_external_tables_query(&self, pattern: Option<&str>) -> Option<String> {
         let base = "SELECT \
             schemaname AS \"Schema\", \
@@ -496,7 +554,8 @@ fn build_svv_tables_query(type_filter: &str, pattern: Option<&str>, verbose: boo
             pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\", \
             pg_catalog.obj_description(c.oid, 'pg_class') AS \"Description\" \
          FROM svv_all_tables t \
-         LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = t.schema_name \
+         LEFT JOIN pg_catalog.pg_namespace n \
+           ON t.database_name = current_database() AND n.nspname = t.schema_name \
          LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name"
     } else {
         "SELECT \
@@ -508,20 +567,27 @@ fn build_svv_tables_query(type_filter: &str, pattern: Option<&str>, verbose: boo
 
     if let Some(p) = pattern {
         let pat = pattern_to_like(p);
-        if pat == "%" || pat == "%.%" {
+        let parts: Vec<&str> = pat.split('.').collect();
+        if parts.len() >= 3 {
+            let parts3: Vec<&str> = pat.splitn(3, '.').collect();
             format!(
-                "{} WHERE t.schema_name NOT LIKE 'pg_temp_%' AND {} ORDER BY 1, 2;",
+                "{} WHERE t.database_name ILIKE '{}' AND t.schema_name ILIKE '{}' AND t.table_name ILIKE '{}' AND t.schema_name NOT LIKE 'pg_temp_%' AND {} ORDER BY 1, 2;",
+                base, parts3[0], parts3[1], parts3[2], type_filter
+            )
+        } else if pat == "%" || pat == "%.%" {
+            format!(
+                "{} WHERE t.database_name = current_database() AND t.schema_name NOT LIKE 'pg_temp_%' AND {} ORDER BY 1, 2;",
                 base, type_filter
             )
-        } else if pat.contains('.') {
-            let parts: Vec<&str> = pat.splitn(2, '.').collect();
+        } else if parts.len() == 2 {
             format!(
-                "{} WHERE t.schema_name ILIKE '{}' AND t.table_name ILIKE '{}' AND {} ORDER BY 1, 2;",
+                "{} WHERE t.database_name = current_database() AND t.schema_name ILIKE '{}' AND t.table_name ILIKE '{}' AND {} ORDER BY 1, 2;",
                 base, parts[0], parts[1], type_filter
             )
         } else {
             format!(
-                "{} WHERE t.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+                "{} WHERE t.database_name = current_database() \
+                   AND t.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
                    AND t.schema_name NOT LIKE 'pg_temp_%' \
                    AND {} \
                    AND t.table_name ILIKE '{}' \
@@ -531,7 +597,8 @@ fn build_svv_tables_query(type_filter: &str, pattern: Option<&str>, verbose: boo
         }
     } else {
         format!(
-            "{} WHERE t.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+            "{} WHERE t.database_name = current_database() \
+               AND t.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
                AND t.schema_name NOT LIKE 'pg_temp_%' \
                AND {} \
              ORDER BY 1, 2;",

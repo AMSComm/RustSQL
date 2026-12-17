@@ -299,3 +299,81 @@ fn test_keystroke_and_paste_prefetch() {
     assert!(fetched_tables.contains(&"analytics.events".to_string()));
     assert!(fetched_tables.contains(&"public.users".to_string()));
 }
+
+#[test]
+fn test_lazy_cross_database_prefetch_and_completion() {
+    use rustsql::repl::completer::{LoadRequest, SchemaLoader};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let completer = SqlCompleter::with_loader(SchemaLoader {
+        tx,
+        notify: Arc::new((Mutex::new(()), Condvar::new())),
+    });
+    completer.set_current_database("dev");
+    completer.update_cache(
+        vec!["public.users".to_string()],
+        vec!["public".to_string()],
+        vec![],
+        vec!["dev".to_string(), "xxx".to_string(), "bad_db".to_string()],
+        vec![],
+    );
+    completer.mark_schema_loaded("public");
+
+    // 1. Typing `xxx.` triggers LoadRequest::Database("xxx"), NOT Schema
+    completer.prefetch_for_input("SELECT * FROM xxx.");
+    match rx.try_recv().unwrap() {
+        LoadRequest::Database(db) => assert_eq!(db, "xxx"),
+        other => panic!("Expected Database(xxx), got {:?}", other),
+    }
+    assert!(rx.try_recv().is_err());
+
+    // 2. After schemas for `xxx` load, completing `xxx.` suggests `xxx.sales.`
+    completer.merge_database_schemas("xxx", vec!["sales".to_string()]);
+    let (start, matches) = completer.complete_input("SELECT * FROM xxx.", 18);
+    assert_eq!(start, 14);
+    assert!(matches.iter().any(|m| m.display == "xxx.sales."));
+
+    // 3. Typing `xxx.sales.` triggers LoadRequest::Schema("xxx.sales")
+    completer.prefetch_for_input("SELECT * FROM xxx.sales.");
+    match rx.try_recv().unwrap() {
+        LoadRequest::Schema(s) => assert_eq!(s, "xxx.sales"),
+        other => panic!("Expected Schema(xxx.sales), got {:?}", other),
+    }
+
+    // 4. After tables for `xxx.sales` load, completing `xxx.sales.` suggests `xxx.sales.orders`
+    completer.merge_schema_objects(
+        "xxx.sales",
+        vec!["xxx.sales.orders".to_string()],
+        vec![],
+        vec![],
+    );
+    let (start, matches) = completer.complete_input("SELECT * FROM xxx.sales.", 24);
+    assert_eq!(start, 14);
+    assert!(matches.iter().any(|m| m.display == "xxx.sales.orders"));
+
+    // 5. Referencing `xxx.sales.orders` triggers LoadRequest::Table("xxx.sales.orders")
+    completer.prefetch_for_input("SELECT * FROM xxx.sales.orders WHERE ");
+    match rx.try_recv().unwrap() {
+        LoadRequest::Table(t) => assert_eq!(t, "xxx.sales.orders"),
+        other => panic!("Expected Table(xxx.sales.orders), got {:?}", other),
+    }
+
+    // 6. If fetching `bad_db` failed (marked loaded/denied with no schemas), do not re-fetch `bad_db.` or `bad_db.foo.` or `bad_db.foo.bar`
+    completer.mark_database_denied("bad_db");
+    completer.prefetch_for_input("SELECT * FROM bad_db.foo.bar WHERE ");
+    assert!(rx.try_recv().is_err());
+
+    // 7. Cross-db permission denial must NOT disable local schema/table completion
+    completer.prefetch_for_input("SELECT * FROM public.users WHERE ");
+    match rx.try_recv().unwrap() {
+        LoadRequest::Table(t) => assert_eq!(t, "public.users"),
+        other => panic!("Expected Table(public.users), got {:?}", other),
+    }
+
+    // 8. If a specific cross-db schema `xxx.secret` is denied, do not retry `xxx.secret.` or `xxx.secret.tbl`
+    completer.merge_database_schemas("xxx", vec!["sales".to_string(), "secret".to_string()]);
+    completer.mark_schema_denied("xxx.secret");
+    completer.prefetch_for_input("SELECT * FROM xxx.secret.tbl WHERE ");
+    assert!(rx.try_recv().is_err());
+}
