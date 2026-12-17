@@ -300,4 +300,27 @@ fn test_extract_command_tag() {
     assert_eq!(extract_command_tag("ALTER TABLE t1 ADD col int", 0), "ALTER TABLE");
     assert_eq!(extract_command_tag("SELECT * FROM t1", 10), "SELECT");
     assert_eq!(extract_command_tag("-- comment\nINSERT INTO t1 VALUES (1)", 1), "INSERT 0 1");
+    assert_eq!(extract_command_tag("", 0), "");
+    assert_eq!(extract_command_tag("   ", 0), "");
+    assert_eq!(extract_command_tag("-- only comment", 0), "");
+    assert_eq!(extract_command_tag("/* block comment */", 0), "");
+}
+
+#[test]
+fn test_multiline_cell_table_alignment() {
+    let res = QueryResult {
+        columns: vec!["Column".to_string(), "Description".to_string()],
+        rows: vec![
+            vec!["id".to_string(), "Primary key\nAuto-increment".to_string()],
+            vec!["name".to_string(), "User name".to_string()],
+        ],
+        command_tag: None,
+        rows_affected: Some(2),
+        duration: Duration::from_millis(1),
+    };
+
+    let output = format_table(&res, false, 1).unwrap();
+    assert!(output.contains(" id     | Primary key   +\n"));
+    assert!(output.contains("        | Auto-increment \n"));
+    assert!(output.contains(" name   | User name      \n"));
 }

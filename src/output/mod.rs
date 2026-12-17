@@ -397,7 +397,7 @@ pub fn extract_command_tag(stmt: &str, rows_affected: u64) -> String {
         "DO" => "DO".to_string(),
         _ => {
             if first.is_empty() {
-                format!("{}", rows_affected)
+                String::new()
             } else {
                 first.to_string()
             }
@@ -547,6 +547,28 @@ pub fn extract_column_string(row: &Row, idx: usize, null_str: &str) -> String {
     if let Ok(v) = row.try_get::<_, Option<chrono::NaiveDate>>(idx) {
         return v
             .map(|d| d.to_string())
+            .unwrap_or_else(|| null_str.to_string());
+    }
+    // Try text[] / varchar[] / name[]
+    if let Ok(v) = row.try_get::<_, Option<Vec<Option<String>>>>(idx) {
+        return v
+            .map(|arr| {
+                let items: Vec<String> = arr
+                    .into_iter()
+                    .map(|el| el.unwrap_or_else(|| "NULL".to_string()))
+                    .collect();
+                format!("{{{}}}", items.join(","))
+            })
+            .unwrap_or_else(|| null_str.to_string());
+    }
+    // Try oid (u32)
+    if let Ok(v) = row.try_get::<_, Option<u32>>(idx) {
+        return v.map(|x| x.to_string()).unwrap_or_else(|| null_str.to_string());
+    }
+    // Try pg_catalog."char" (i8)
+    if let Ok(v) = row.try_get::<_, Option<i8>>(idx) {
+        return v
+            .map(|c| (c as u8 as char).to_string())
             .unwrap_or_else(|| null_str.to_string());
     }
     // Try byte slice

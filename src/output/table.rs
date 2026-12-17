@@ -12,6 +12,18 @@ fn display_width(s: &str) -> usize {
 }
 
 #[inline]
+fn cell_display_width(s: &str) -> usize {
+    if !s.contains('\n') {
+        display_width(s)
+    } else {
+        s.split('\n')
+            .map(|line| display_width(line.trim_end_matches('\r')))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+#[inline]
 fn push_chars(out: &mut String, ch: char, count: usize) {
     for _ in 0..count {
         out.push(ch);
@@ -60,7 +72,7 @@ pub fn format_table(result: &QueryResult, tuples_only: bool, border: u8) -> Resu
         let mut max_w = if tuples_only { 0 } else { display_width(col_name) };
         for row in &result.rows {
             if let Some(val) = row.get(col_idx) {
-                max_w = max_w.max(display_width(val));
+                max_w = max_w.max(cell_display_width(val));
             }
         }
         widths.push(max_w);
@@ -125,28 +137,65 @@ pub fn format_table(result: &QueryResult, tuples_only: bool, border: u8) -> Resu
 
     // 4. Data rows
     for row in &result.rows {
-        if border == 2 && !tuples_only {
-            out.push('|');
-        }
-        for (i, &w) in widths.iter().enumerate() {
-            let val = row.get(i).map(|s| s.as_str()).unwrap_or("");
-            let pad = w.saturating_sub(display_width(val));
-            out.push(' ');
-            if is_numeric[i] {
-                push_chars(&mut out, ' ', pad);
-                out.push_str(val);
-            } else {
-                out.push_str(val);
-                push_chars(&mut out, ' ', pad);
-            }
-            out.push(' ');
-            if ((border >= 1 || tuples_only) && i + 1 < num_cols)
-                || (border == 2 && !tuples_only && i + 1 == num_cols)
-            {
+        let is_multiline = row.iter().any(|v| v.contains('\n'));
+        if !is_multiline {
+            if border == 2 && !tuples_only {
                 out.push('|');
             }
+            for (i, &w) in widths.iter().enumerate() {
+                let val = row.get(i).map(|s| s.as_str()).unwrap_or("");
+                let pad = w.saturating_sub(display_width(val));
+                out.push(' ');
+                if is_numeric[i] {
+                    push_chars(&mut out, ' ', pad);
+                    out.push_str(val);
+                } else {
+                    out.push_str(val);
+                    push_chars(&mut out, ' ', pad);
+                }
+                out.push(' ');
+                if ((border >= 1 || tuples_only) && i + 1 < num_cols)
+                    || (border == 2 && !tuples_only && i + 1 == num_cols)
+                {
+                    out.push('|');
+                }
+            }
+            out.push('\n');
+        } else {
+            let cell_lines: Vec<Vec<&str>> = (0..num_cols)
+                .map(|i| {
+                    let val = row.get(i).map(|s| s.as_str()).unwrap_or("");
+                    val.split('\n').map(|l| l.trim_end_matches('\r')).collect()
+                })
+                .collect();
+            let max_lines = cell_lines.iter().map(|l| l.len()).max().unwrap_or(1);
+
+            for line_idx in 0..max_lines {
+                if border == 2 && !tuples_only {
+                    out.push('|');
+                }
+                for (i, &w) in widths.iter().enumerate() {
+                    let seg = cell_lines[i].get(line_idx).copied().unwrap_or("");
+                    let has_more = line_idx + 1 < cell_lines[i].len();
+                    let pad = w.saturating_sub(display_width(seg));
+                    out.push(' ');
+                    if is_numeric[i] && line_idx == 0 {
+                        push_chars(&mut out, ' ', pad);
+                        out.push_str(seg);
+                    } else {
+                        out.push_str(seg);
+                        push_chars(&mut out, ' ', pad);
+                    }
+                    out.push(if has_more { '+' } else { ' ' });
+                    if ((border >= 1 || tuples_only) && i + 1 < num_cols)
+                        || (border == 2 && !tuples_only && i + 1 == num_cols)
+                    {
+                        out.push('|');
+                    }
+                }
+                out.push('\n');
+            }
         }
-        out.push('\n');
     }
 
     // 5. Bottom border (only if border == 2 and not tuples_only)
@@ -216,7 +265,7 @@ pub fn estimate_table_width(result: &QueryResult, tuples_only: bool, border: u8)
         let mut max_w = if tuples_only { 0 } else { display_width(col_name) };
         for row in &result.rows {
             if let Some(val) = row.get(col_idx) {
-                max_w = max_w.max(display_width(val));
+                max_w = max_w.max(cell_display_width(val));
             }
         }
         total_w += max_w;

@@ -475,6 +475,16 @@ pub fn is_transport_disconnect_error(err_msg: &str) -> bool {
         || lower.contains("closed")
 }
 
+/// Format an error for REPL display without duplicating an existing `ERROR:` prefix.
+fn format_repl_error(err: &impl std::fmt::Display) -> String {
+    let msg = err.to_string();
+    if msg.starts_with("ERROR:") {
+        msg
+    } else {
+        format!("ERROR: {}", msg)
+    }
+}
+
 struct QueryOutcome {
     succeeded: bool,
     reconnected: bool,
@@ -611,7 +621,7 @@ async fn execute_query_with_session(
                                     reconnected: true,
                                 },
                                 Some(Err(retry_err)) => {
-                                    eprintln!("{}", format!("ERROR: {}", retry_err).red().bold());
+                                    eprintln!("{}", format_repl_error(&retry_err).red().bold());
                                     crate::logger::log_error(
                                         "Query execution error (after retry)",
                                         &format!("{}\nSQL: {}", retry_err, query),
@@ -627,7 +637,7 @@ async fn execute_query_with_session(
                                 },
                             };
                         } else {
-                            eprintln!("{}", format!("ERROR: {}", e).red().bold());
+                            eprintln!("{}", format_repl_error(&e).red().bold());
                             eprintln!("{}", "Reset: Succeeded.".green().bold());
                             if had_ephemeral_state {
                                 eprintln!(
@@ -639,13 +649,13 @@ async fn execute_query_with_session(
                         }
                     }
                     Err(re_err) => {
-                        eprintln!("{}", format!("ERROR: {}", e).red().bold());
+                        eprintln!("{}", format_repl_error(&e).red().bold());
                         eprintln!("{}", format!("Reset: Failed: {}", re_err).red().bold());
                         crate::logger::log_error("Connection reset failed", &re_err);
                     }
                 }
             } else {
-                eprintln!("{}", format!("ERROR: {}", e).red().bold());
+                eprintln!("{}", format_repl_error(&e).red().bold());
                 crate::logger::log_error("Query execution error", &format!("{}\nSQL: {}", e, query));
             }
 
@@ -705,7 +715,7 @@ async fn fetch_table_columns(
         None => (None, clean.as_str()),
     };
 
-    let sql = dialect.describe_table_query(schema, tbl_name);
+    let sql = dialect.describe_table_query(schema, tbl_name, false);
     let mut cols = Vec::new();
     match client.query(&sql, &[]).await {
         Ok(rows) => {
@@ -742,8 +752,8 @@ async fn fetch_schema_objects(
     include_unqualified: bool,
 ) -> std::result::Result<(Vec<String>, Vec<String>, Vec<String>), bool> {
     let pattern = format!("{}.*", schema.replace('\'', "''"));
-    let tbl_sql = dialect.list_tables_query(Some(&pattern));
-    let view_sql = dialect.list_views_query(Some(&pattern));
+    let tbl_sql = dialect.list_tables_query(Some(&pattern), false);
+    let view_sql = dialect.list_views_query(Some(&pattern), false);
     let fn_sql = dialect.list_functions_query(Some(&pattern), false);
 
     let (res_tbl, res_view, res_fn) = tokio::join!(
@@ -804,13 +814,13 @@ pub async fn preload_cache(conn: &DbConnection, completer: &SqlCompleter) {
         }
     };
 
-    let schema_sql = conn.dialect.list_schemas_query(None);
-    let db_sql = conn.dialect.list_databases_query();
+    let schema_sql = conn.dialect.list_schemas_query(None, false);
+    let db_sql = conn.dialect.list_databases_query(None, false);
 
     let (obj_res, res_schema, res_db) = tokio::join!(
         fetch_schema_objects(&conn.client, &*conn.dialect, &default_schema, true),
         conn.client.query(&schema_sql, &[]),
-        conn.client.query(db_sql, &[]),
+        conn.client.query(&db_sql, &[]),
     );
 
     let (tables, views, functions) = match obj_res {
@@ -902,5 +912,17 @@ mod tests {
         assert!(!is_transport_disconnect_error(
             "FATAL: terminating connection due to administrator command"
         ));
+    }
+
+    #[test]
+    fn test_format_repl_error_avoids_duplicate_prefix() {
+        assert_eq!(
+            format_repl_error(&"ERROR:  column \"x\" does not exist"),
+            "ERROR:  column \"x\" does not exist"
+        );
+        assert_eq!(
+            format_repl_error(&"connection closed"),
+            "ERROR: connection closed"
+        );
     }
 }

@@ -6,15 +6,36 @@ fn test_parse_meta_commands() {
     assert!(matches!(parse_meta_command("\\q"), Some(MetaCommand::Quit)));
     assert!(matches!(parse_meta_command("\\quit"), Some(MetaCommand::Quit)));
     assert!(matches!(parse_meta_command("\\?"), Some(MetaCommand::HelpGeneral)));
-    assert!(matches!(parse_meta_command("\\l"), Some(MetaCommand::ListDatabases)));
-    assert!(matches!(parse_meta_command("\\list"), Some(MetaCommand::ListDatabases)));
+
+    // \l, \list, \l+
+    assert!(matches!(parse_meta_command("\\l"), Some(MetaCommand::ListDatabases(None, false))));
+    assert!(matches!(parse_meta_command("\\list"), Some(MetaCommand::ListDatabases(None, false))));
+    assert!(matches!(parse_meta_command("\\l+"), Some(MetaCommand::ListDatabases(None, true))));
+    if let Some(MetaCommand::ListDatabases(pat, verbose)) = parse_meta_command("\\l+ prod*") {
+        assert_eq!(pat.unwrap(), "prod*");
+        assert!(verbose);
+    } else {
+        panic!("Expected \\l+ with pattern");
+    }
+
     assert!(matches!(parse_meta_command("\\x"), Some(MetaCommand::ToggleExpanded(None))));
     assert!(matches!(parse_meta_command("\\timing"), Some(MetaCommand::ToggleTiming(None))));
     assert!(matches!(parse_meta_command("\\t"), Some(MetaCommand::ToggleTuplesOnly(None))));
     assert!(matches!(parse_meta_command("\\t on"), Some(MetaCommand::ToggleTuplesOnly(Some(true)))));
     assert!(matches!(parse_meta_command("\\t off"), Some(MetaCommand::ToggleTuplesOnly(Some(false)))));
     assert!(matches!(parse_meta_command("\\conninfo"), Some(MetaCommand::ConnInfo)));
-    assert!(matches!(parse_meta_command("\\ds"), Some(MetaCommand::ListSequences(None))));
+
+    // \dn, \dt, \dv, \dm, \ds with +
+    assert!(matches!(parse_meta_command("\\dn"), Some(MetaCommand::ListSchemas(None, false))));
+    assert!(matches!(parse_meta_command("\\dn+"), Some(MetaCommand::ListSchemas(None, true))));
+    assert!(matches!(parse_meta_command("\\dt"), Some(MetaCommand::ListTables(None, false))));
+    assert!(matches!(parse_meta_command("\\dt+"), Some(MetaCommand::ListTables(None, true))));
+    assert!(matches!(parse_meta_command("\\dv"), Some(MetaCommand::ListViews(None, false))));
+    assert!(matches!(parse_meta_command("\\dv+"), Some(MetaCommand::ListViews(None, true))));
+    assert!(matches!(parse_meta_command("\\dm"), Some(MetaCommand::ListMaterializedViews(None, false))));
+    assert!(matches!(parse_meta_command("\\dm+"), Some(MetaCommand::ListMaterializedViews(None, true))));
+    assert!(matches!(parse_meta_command("\\ds"), Some(MetaCommand::ListSequences(None, false))));
+    assert!(matches!(parse_meta_command("\\ds+"), Some(MetaCommand::ListSequences(None, true))));
     assert!(matches!(parse_meta_command("\\dsh"), Some(MetaCommand::ListDatashares)));
     assert!(matches!(parse_meta_command("\\dex"), Some(MetaCommand::ListExternalTables(None))));
 
@@ -48,15 +69,19 @@ fn test_parse_meta_commands() {
         panic!("Expected \\sf+ command");
     }
 
-    // \di, \dm, \dT, \dp, \z, \dx
+    // \di, \dT, \dp, \z, \dx, \du, \dg
     assert!(matches!(parse_meta_command("\\di"), Some(MetaCommand::ListIndexes(None, false))));
     assert!(matches!(parse_meta_command("\\di+"), Some(MetaCommand::ListIndexes(None, true))));
-    assert!(matches!(parse_meta_command("\\dm"), Some(MetaCommand::ListMaterializedViews(None))));
     assert!(matches!(parse_meta_command("\\dT"), Some(MetaCommand::ListTypes(None, false))));
     assert!(matches!(parse_meta_command("\\dT+"), Some(MetaCommand::ListTypes(None, true))));
     assert!(matches!(parse_meta_command("\\dp"), Some(MetaCommand::ListPrivileges(None))));
     assert!(matches!(parse_meta_command("\\z"), Some(MetaCommand::ListPrivileges(None))));
-    assert!(matches!(parse_meta_command("\\dx"), Some(MetaCommand::ListExtensions(None))));
+    assert!(matches!(parse_meta_command("\\dx"), Some(MetaCommand::ListExtensions(None, false))));
+    assert!(matches!(parse_meta_command("\\dx+"), Some(MetaCommand::ListExtensions(None, true))));
+    assert!(matches!(parse_meta_command("\\du"), Some(MetaCommand::ListUsers(None, false))));
+    assert!(matches!(parse_meta_command("\\du+"), Some(MetaCommand::ListUsers(None, true))));
+    assert!(matches!(parse_meta_command("\\dg"), Some(MetaCommand::ListUsers(None, false))));
+    assert!(matches!(parse_meta_command("\\dg+"), Some(MetaCommand::ListUsers(None, true))));
 
     // Operating system / session commands: \cd, \!, \o, \watch
     assert!(matches!(parse_meta_command("\\cd"), Some(MetaCommand::ChangeDirectory(None))));
@@ -84,10 +109,17 @@ fn test_parse_meta_commands() {
     assert!(matches!(parse_meta_command("\\watch 5"), Some(MetaCommand::Watch(Some(5)))));
 
     // Pattern matching
-    if let Some(MetaCommand::ListTables(pat)) = parse_meta_command("\\dt users*") {
+    if let Some(MetaCommand::ListTables(pat, verbose)) = parse_meta_command("\\dt users*") {
         assert_eq!(pat.unwrap(), "users*");
+        assert!(!verbose);
     } else {
         panic!("Expected \\dt with pattern");
+    }
+    if let Some(MetaCommand::ListTables(pat, verbose)) = parse_meta_command("\\dt+ users*") {
+        assert_eq!(pat.unwrap(), "users*");
+        assert!(verbose);
+    } else {
+        panic!("Expected \\dt+ with pattern");
     }
 
     // External partitions
@@ -98,12 +130,29 @@ fn test_parse_meta_commands() {
         panic!("Expected \\dep with schema and table");
     }
 
-    // Describe table
-    if let Some(MetaCommand::Describe(schema, table)) = parse_meta_command("\\d public.customers") {
+    // Describe table (\d and \d+) and \d relation listing
+    assert!(matches!(parse_meta_command("\\d"), Some(MetaCommand::ListRelations(None, false))));
+    assert!(matches!(parse_meta_command("\\d+"), Some(MetaCommand::ListRelations(None, true))));
+    if let Some(MetaCommand::ListRelations(pat, verbose)) = parse_meta_command("\\d+ public.*") {
+        assert_eq!(pat.unwrap(), "public.*");
+        assert!(verbose);
+    } else {
+        panic!("Expected \\d+ with wildcard");
+    }
+
+    if let Some(MetaCommand::Describe(schema, table, verbose)) = parse_meta_command("\\d public.customers") {
         assert_eq!(schema.unwrap(), "public");
         assert_eq!(table, "customers");
+        assert!(!verbose);
     } else {
         panic!("Expected \\d with schema and table");
+    }
+    if let Some(MetaCommand::Describe(schema, table, verbose)) = parse_meta_command("\\d+ public.customers") {
+        assert_eq!(schema.unwrap(), "public");
+        assert_eq!(table, "customers");
+        assert!(verbose);
+    } else {
+        panic!("Expected \\d+ with schema and table");
     }
 
     // Connect command

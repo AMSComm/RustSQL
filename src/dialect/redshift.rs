@@ -1,4 +1,4 @@
-use super::Dialect;
+use super::{escape_sql_literal, pattern_to_like, Dialect};
 
 pub struct RedshiftDialect;
 
@@ -11,116 +11,137 @@ impl Dialect for RedshiftDialect {
         true
     }
 
-    fn list_databases_query(&self) -> &'static str {
+    fn list_databases_query(&self, pattern: Option<&str>, verbose: bool) -> String {
         // Redshift unified database view: shows local databases and datashare databases
-        "SELECT \
-            database_name AS \"Name\", \
-            database_owner AS \"Owner\", \
-            database_type AS \"Type\", \
-            database_isolation_level AS \"Isolation Level\" \
-         FROM svv_redshift_databases \
-         ORDER BY 1;"
-    }
-
-    fn list_schemas_query(&self, pattern: Option<&str>) -> String {
-        let base = "SELECT \
-            schema_name AS \"Name\", \
-            schema_owner AS \"Owner\", \
-            schema_type AS \"Type\", \
-            source_database AS \"Source Database\" \
-         FROM svv_all_schemas \
-         WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
-           AND schema_name NOT LIKE 'pg_temp_%'";
+        let base = if verbose {
+            "SELECT \
+                db.database_name AS \"Name\", \
+                db.database_owner AS \"Owner\", \
+                db.database_type AS \"Type\", \
+                db.database_isolation_level AS \"Isolation Level\", \
+                pg_catalog.shobj_description(d.oid, 'pg_database') AS \"Description\" \
+             FROM svv_redshift_databases db \
+             LEFT JOIN pg_catalog.pg_database d ON d.datname = db.database_name"
+        } else {
+            "SELECT \
+                db.database_name AS \"Name\", \
+                db.database_owner AS \"Owner\", \
+                db.database_type AS \"Type\", \
+                db.database_isolation_level AS \"Isolation Level\" \
+             FROM svv_redshift_databases db"
+        };
 
         if let Some(p) = pattern {
-            let pat = p.replace('*', "%");
-            format!("{} AND schema_name ILIKE '{}' ORDER BY schema_type, schema_name;", base, pat)
-        } else {
-            format!("{} ORDER BY schema_type, schema_name;", base)
-        }
-    }
-
-    fn list_tables_query(&self, pattern: Option<&str>) -> String {
-        let base = "SELECT \
-            schema_name AS \"Schema\", \
-            table_name AS \"Name\", \
-            table_type AS \"Type\" \
-         FROM svv_all_tables";
-
-        if let Some(p) = pattern {
-            let pat = p.replace('*', "%");
-            if pat == "%" || pat == "%.%" {
-                // \dt * or \dt *.*: show all tables across all schemas (excluding only internal temp)
-                format!("{} WHERE schema_name NOT LIKE 'pg_temp_%' AND table_type IN ('TABLE', 'EXTERNAL TABLE') ORDER BY 1, 2;", base)
-            } else if pat.contains('.') {
-                let parts: Vec<&str> = pat.splitn(2, '.').collect();
-                format!(
-                    "{} WHERE schema_name ILIKE '{}' AND table_name ILIKE '{}' AND table_type IN ('TABLE', 'EXTERNAL TABLE') ORDER BY 1, 2;",
-                    base, parts[0], parts[1]
-                )
-            } else {
-                format!(
-                    "{} WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
-                       AND schema_name NOT LIKE 'pg_temp_%' \
-                       AND table_type IN ('TABLE', 'EXTERNAL TABLE') \
-                       AND table_name ILIKE '{}' \
-                     ORDER BY 1, 2;",
-                    base, pat
-                )
-            }
-        } else {
-            // \dt without pattern: exclude system schemas
             format!(
-                "{} WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
-                   AND schema_name NOT LIKE 'pg_temp_%' \
-                   AND table_type IN ('TABLE', 'EXTERNAL TABLE') \
-                 ORDER BY 1, 2;",
-                base
+                "{} WHERE db.database_name ILIKE '{}' ORDER BY 1;",
+                base,
+                pattern_to_like(p)
             )
+        } else {
+            format!("{} ORDER BY 1;", base)
         }
     }
 
-    fn list_views_query(&self, pattern: Option<&str>) -> String {
-        let base = "SELECT \
-            schema_name AS \"Schema\", \
-            table_name AS \"Name\", \
-            table_type AS \"Type\" \
-         FROM svv_all_tables \
-         WHERE table_type IN ('VIEW', 'MATERIALIZED VIEW', 'SECURE VIEW', 'LATE BINDING VIEW')";
+    fn list_schemas_query(&self, pattern: Option<&str>, verbose: bool) -> String {
+        let base = if verbose {
+            "SELECT \
+                s.schema_name AS \"Name\", \
+                s.schema_owner AS \"Owner\", \
+                s.schema_type AS \"Type\", \
+                s.source_database AS \"Source Database\", \
+                pg_catalog.array_to_string(n.nspacl, E'\\n') AS \"Access privileges\", \
+                pg_catalog.obj_description(n.oid, 'pg_namespace') AS \"Description\" \
+             FROM svv_all_schemas s \
+             LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name \
+             WHERE s.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+               AND s.schema_name NOT LIKE 'pg_temp_%'"
+        } else {
+            "SELECT \
+                s.schema_name AS \"Name\", \
+                s.schema_owner AS \"Owner\", \
+                s.schema_type AS \"Type\", \
+                s.source_database AS \"Source Database\" \
+             FROM svv_all_schemas s \
+             WHERE s.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+               AND s.schema_name NOT LIKE 'pg_temp_%'"
+        };
 
-        apply_redshift_table_pattern(base, pattern)
+        if let Some(p) = pattern {
+            format!(
+                "{} AND s.schema_name ILIKE '{}' ORDER BY s.schema_type, s.schema_name;",
+                base,
+                pattern_to_like(p)
+            )
+        } else {
+            format!("{} ORDER BY s.schema_type, s.schema_name;", base)
+        }
     }
 
-    fn list_materialized_views_query(&self, pattern: Option<&str>) -> String {
-        let base = "SELECT \
-            schema_name AS \"Schema\", \
-            table_name AS \"Name\", \
-            table_type AS \"Type\" \
-         FROM svv_all_tables \
-         WHERE table_type = 'MATERIALIZED VIEW'";
-
-        apply_redshift_table_pattern(base, pattern)
+    fn list_relations_query(&self, pattern: Option<&str>, verbose: bool) -> String {
+        build_svv_tables_query(
+            "t.table_type IN ('TABLE', 'EXTERNAL TABLE', 'VIEW', 'MATERIALIZED VIEW', 'SECURE VIEW', 'LATE BINDING VIEW')",
+            pattern,
+            verbose,
+        )
     }
 
-    fn list_indexes_query(&self, pattern: Option<&str>, _verbose: bool) -> String {
-        let base = "SELECT \
-            n.nspname AS \"Schema\", \
-            c.relname AS \"Name\", \
-            'index' AS \"Type\", \
-            pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\", \
-            c2.relname AS \"Table\" \
-         FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid \
-         JOIN pg_catalog.pg_class c2 ON c2.oid = i.indrelid \
-         WHERE c.relkind = 'i' \
-           AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-           AND n.nspname NOT LIKE 'pg_temp_%'";
+    fn list_tables_query(&self, pattern: Option<&str>, verbose: bool) -> String {
+        build_svv_tables_query(
+            "t.table_type IN ('TABLE', 'EXTERNAL TABLE')",
+            pattern,
+            verbose,
+        )
+    }
+
+    fn list_views_query(&self, pattern: Option<&str>, verbose: bool) -> String {
+        build_svv_tables_query(
+            "t.table_type IN ('VIEW', 'MATERIALIZED VIEW', 'SECURE VIEW', 'LATE BINDING VIEW')",
+            pattern,
+            verbose,
+        )
+    }
+
+    fn list_materialized_views_query(&self, pattern: Option<&str>, verbose: bool) -> String {
+        build_svv_tables_query("t.table_type = 'MATERIALIZED VIEW'", pattern, verbose)
+    }
+
+    fn list_indexes_query(&self, pattern: Option<&str>, verbose: bool) -> String {
+        let base = if verbose {
+            "SELECT \
+                n.nspname AS \"Schema\", \
+                c.relname AS \"Name\", \
+                'index' AS \"Type\", \
+                pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\", \
+                c2.relname AS \"Table\", \
+                pg_catalog.pg_get_indexdef(i.indexrelid, 0, true) AS \"Definition\", \
+                pg_catalog.obj_description(c.oid, 'pg_class') AS \"Description\" \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid \
+             JOIN pg_catalog.pg_class c2 ON c2.oid = i.indrelid \
+             WHERE c.relkind = 'i' \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+               AND n.nspname NOT LIKE 'pg_temp_%'"
+        } else {
+            "SELECT \
+                n.nspname AS \"Schema\", \
+                c.relname AS \"Name\", \
+                'index' AS \"Type\", \
+                pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\", \
+                c2.relname AS \"Table\" \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid \
+             JOIN pg_catalog.pg_class c2 ON c2.oid = i.indrelid \
+             WHERE c.relkind = 'i' \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+               AND n.nspname NOT LIKE 'pg_temp_%'"
+        };
 
         apply_pg_pattern(base, pattern, "n.nspname", "c.relname")
     }
 
-    fn list_sequences_query(&self, _pattern: Option<&str>) -> String {
+    fn list_sequences_query(&self, _pattern: Option<&str>, _verbose: bool) -> String {
         // Redshift uses IDENTITY columns instead of sequences.
         "SELECT 'Sequences are not supported on Amazon Redshift. Use IDENTITY columns or \\dsh for Data Shares.' AS \"Notice\";".to_string()
     }
@@ -140,7 +161,8 @@ impl Dialect for RedshiftDialect {
                 pg_catalog.pg_get_userbyid(p.proowner) AS \"Owner\", \
                 CASE WHEN p.prosecdef THEN 'definer' ELSE 'invoker' END AS \"Security\", \
                 l.lanname AS \"Language\", \
-                p.prosrc AS \"Source code\" \
+                p.prosrc AS \"Source code\", \
+                pg_catalog.obj_description(p.oid, 'pg_proc') AS \"Description\" \
              FROM pg_catalog.pg_proc_info p \
              JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
              LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
@@ -163,20 +185,7 @@ impl Dialect for RedshiftDialect {
                AND n.nspname NOT LIKE 'pg_temp_%'"
         };
 
-        if let Some(p) = pattern {
-            let pat = p.replace('*', "%");
-            if pat.contains('.') {
-                let parts: Vec<&str> = pat.splitn(2, '.').collect();
-                format!(
-                    "{} AND n.nspname ILIKE '{}' AND p.proname ILIKE '{}' ORDER BY 1, 2, 4;",
-                    base, parts[0], parts[1]
-                )
-            } else {
-                format!("{} AND p.proname ILIKE '{}' ORDER BY 1, 2, 4;", base, pat)
-            }
-        } else {
-            format!("{} ORDER BY 1, 2, 4;", base)
-        }
+        apply_proc_pattern(base, pattern)
     }
 
     fn list_types_query(&self, pattern: Option<&str>, verbose: bool) -> String {
@@ -206,7 +215,7 @@ impl Dialect for RedshiftDialect {
         };
 
         if let Some(p) = pattern {
-            let pat = p.replace('*', "%");
+            let pat = pattern_to_like(p);
             if pat.contains('.') {
                 let parts: Vec<&str> = pat.splitn(2, '.').collect();
                 format!(
@@ -230,7 +239,7 @@ impl Dialect for RedshiftDialect {
                 WHEN 'v' THEN 'view' \
                 ELSE 'other' \
             END AS \"Type\", \
-            pg_catalog.array_to_string(c.relacl, E'\n') AS \"Access privileges\" \
+            pg_catalog.array_to_string(c.relacl, E'\\n') AS \"Access privileges\" \
          FROM pg_catalog.pg_class c \
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind IN ('r', 'v') \
@@ -240,13 +249,18 @@ impl Dialect for RedshiftDialect {
         apply_pg_pattern(base, pattern, "n.nspname", "c.relname")
     }
 
-    fn list_extensions_query(&self) -> Option<&'static str> {
+    fn list_extensions_query(&self, _pattern: Option<&str>) -> Option<String> {
+        None
+    }
+
+    fn list_extension_objects_query(&self, _pattern: Option<&str>) -> Option<String> {
         None
     }
 
     fn show_function_query(&self, name: &str) -> String {
-        if name.contains('.') {
-            let parts: Vec<&str> = name.splitn(2, '.').collect();
+        let clean = escape_sql_literal(name);
+        if clean.contains('.') {
+            let parts: Vec<&str> = clean.splitn(2, '.').collect();
             format!(
                 "SELECT p.prosrc \
                  FROM pg_catalog.pg_proc p \
@@ -264,26 +278,45 @@ impl Dialect for RedshiftDialect {
                    AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
                  ORDER BY (n.nspname = 'public') DESC \
                  LIMIT 1;",
-                name
+                clean
             )
         }
     }
 
-    fn list_users_query(&self) -> &'static str {
-        "SELECT \
-            usename AS \"Role name\", \
-            CASE WHEN usesuper THEN 'yes' ELSE 'no' END AS \"Superuser\", \
-            CASE WHEN usecreatedb THEN 'yes' ELSE 'no' END AS \"Create DB\", \
-            valuntil AS \"Valid until\" \
-         FROM pg_user \
-         ORDER BY 1;"
+    fn list_users_query(&self, pattern: Option<&str>, _verbose: bool) -> String {
+        let filter = if let Some(p) = pattern {
+            format!(" WHERE usename ILIKE '{}'", pattern_to_like(p))
+        } else {
+            String::new()
+        };
+        format!(
+            "SELECT \
+                usename AS \"Role name\", \
+                CASE WHEN usesuper THEN 'yes' ELSE 'no' END AS \"Superuser\", \
+                CASE WHEN usecreatedb THEN 'yes' ELSE 'no' END AS \"Create DB\", \
+                valuntil AS \"Valid until\" \
+             FROM pg_user{} \
+             ORDER BY 1;",
+            filter
+        )
     }
 
-    fn describe_table_query(&self, schema: Option<&str>, table: &str) -> String {
+    fn describe_table_query(&self, schema: Option<&str>, table: &str, verbose: bool) -> String {
+        let tbl = escape_sql_literal(table);
         let schema_filter = if let Some(s) = schema {
-            format!("AND (n.nspname = lower('{}') OR n.nspname = '{}' OR n.nspname ILIKE '{}')", s, s, s)
+            let sch = escape_sql_literal(s);
+            format!(
+                "AND (n2.nspname = lower('{}') OR n2.nspname = '{}' OR n2.nspname ILIKE '{}')",
+                sch, sch, sch
+            )
         } else {
-            "AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_temp_%'".to_string()
+            "AND (n2.nspname NOT LIKE 'pg_temp_%' OR pg_catalog.pg_table_is_visible(c2.oid))".to_string()
+        };
+
+        let desc_col = if verbose {
+            ", pg_catalog.col_description(a.attrelid, a.attnum) AS \"Description\""
+        } else {
+            ""
         };
 
         format!(
@@ -305,22 +338,33 @@ impl Dialect for RedshiftDialect {
                 CASE WHEN a.attisdistkey THEN 'true' ELSE 'false' END AS \"DistKey\", \
                 CASE WHEN a.attsortkeyord > 0 THEN a.attsortkeyord::text ELSE '' END AS \"SortKey\", \
                 CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS \"Nullable\", \
-                COALESCE(pg_catalog.pg_get_expr(d.adbin, d.adrelid), '') AS \"Default\" \
+                COALESCE(pg_catalog.pg_get_expr(d.adbin, d.adrelid), '') AS \"Default\"{} \
              FROM pg_catalog.pg_attribute a \
-             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-             WHERE (c.relname = lower('{}') OR c.relname = '{}' OR c.relname ILIKE '{}') {} \
+             WHERE a.attrelid = ( \
+                 SELECT c2.oid \
+                 FROM pg_catalog.pg_class c2 \
+                 JOIN pg_catalog.pg_namespace n2 ON n2.oid = c2.relnamespace \
+                 WHERE (c2.relname = lower('{}') OR c2.relname = '{}' OR c2.relname ILIKE '{}') \
+                   {} \
+                   AND c2.relkind <> 't' \
+                 ORDER BY \
+                    CASE WHEN n2.nspname IN ('pg_catalog', 'information_schema') THEN 1 ELSE 0 END, \
+                    CASE WHEN pg_catalog.pg_table_is_visible(c2.oid) THEN 0 ELSE 1 END, \
+                    CASE WHEN c2.relname = lower('{}') THEN 0 WHEN c2.relname = '{}' THEN 1 ELSE 2 END, \
+                    c2.oid \
+                 LIMIT 1 \
+             ) \
                AND a.attnum > 0 AND NOT a.attisdropped \
-             ORDER BY \
-                CASE WHEN pg_catalog.pg_table_is_visible(c.oid) THEN 0 ELSE 1 END, \
-                a.attnum;",
-            table, table, table, schema_filter
+             ORDER BY a.attnum;",
+            desc_col, tbl, tbl, tbl, schema_filter, tbl, tbl
         )
     }
 
     fn describe_external_table_query(&self, schema: Option<&str>, table: &str) -> Option<String> {
+        let tbl = escape_sql_literal(table);
         let q = if let Some(s) = schema {
+            let sch = escape_sql_literal(s);
             format!(
                 "SELECT \
                     columnname AS \"Column\", \
@@ -329,7 +373,7 @@ impl Dialect for RedshiftDialect {
                  FROM svv_external_columns \
                  WHERE schemaname = lower('{}') AND tablename = lower('{}') \
                  ORDER BY columnnum;",
-                s, table
+                sch, tbl
             )
         } else {
             format!(
@@ -341,7 +385,7 @@ impl Dialect for RedshiftDialect {
                  FROM svv_external_columns \
                  WHERE tablename = lower('{}') \
                  ORDER BY schemaname, columnnum;",
-                table
+                tbl
             )
         };
         Some(q)
@@ -357,7 +401,7 @@ impl Dialect for RedshiftDialect {
          FROM svv_external_tables";
 
         let q = if let Some(p) = pattern {
-            let pat = p.replace('*', "%");
+            let pat = pattern_to_like(p);
             format!("{} WHERE tablename ILIKE '{}' ORDER BY 1, 2;", base, pat)
         } else {
             format!("{} ORDER BY 1, 2;", base)
@@ -366,7 +410,9 @@ impl Dialect for RedshiftDialect {
     }
 
     fn list_external_partitions_query(&self, schema: Option<&str>, table: &str) -> Option<String> {
+        let tbl = escape_sql_literal(table);
         let q = if let Some(s) = schema {
+            let sch = escape_sql_literal(s);
             format!(
                 "SELECT \
                     schemaname AS \"Schema\", \
@@ -376,7 +422,7 @@ impl Dialect for RedshiftDialect {
                  FROM svv_external_partitions \
                  WHERE schemaname = '{}' AND tablename = '{}' \
                  ORDER BY 1, 2 LIMIT 100;",
-                s, table
+                sch, tbl
             )
         } else {
             format!(
@@ -388,7 +434,7 @@ impl Dialect for RedshiftDialect {
                  FROM svv_external_partitions \
                  WHERE tablename = '{}' \
                  ORDER BY 1, 2 LIMIT 100;",
-                table
+                tbl
             )
         };
         Some(q)
@@ -418,7 +464,8 @@ pub fn fallback_redshift_functions_query(pattern: Option<&str>, verbose: bool) -
             pg_catalog.pg_get_userbyid(p.proowner) AS \"Owner\", \
             CASE WHEN p.prosecdef THEN 'definer' ELSE 'invoker' END AS \"Security\", \
             l.lanname AS \"Language\", \
-            p.prosrc AS \"Source code\" \
+            p.prosrc AS \"Source code\", \
+            pg_catalog.obj_description(p.oid, 'pg_proc') AS \"Description\" \
          FROM pg_catalog.pg_proc p \
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
          LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
@@ -437,8 +484,65 @@ pub fn fallback_redshift_functions_query(pattern: Option<&str>, verbose: bool) -
            AND n.nspname NOT LIKE 'pg_temp_%'"
     };
 
+    apply_proc_pattern(base, pattern)
+}
+
+fn build_svv_tables_query(type_filter: &str, pattern: Option<&str>, verbose: bool) -> String {
+    let base = if verbose {
+        "SELECT \
+            t.schema_name AS \"Schema\", \
+            t.table_name AS \"Name\", \
+            t.table_type AS \"Type\", \
+            pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\", \
+            pg_catalog.obj_description(c.oid, 'pg_class') AS \"Description\" \
+         FROM svv_all_tables t \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = t.schema_name \
+         LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name"
+    } else {
+        "SELECT \
+            t.schema_name AS \"Schema\", \
+            t.table_name AS \"Name\", \
+            t.table_type AS \"Type\" \
+         FROM svv_all_tables t"
+    };
+
     if let Some(p) = pattern {
-        let pat = p.replace('*', "%");
+        let pat = pattern_to_like(p);
+        if pat == "%" || pat == "%.%" {
+            format!(
+                "{} WHERE t.schema_name NOT LIKE 'pg_temp_%' AND {} ORDER BY 1, 2;",
+                base, type_filter
+            )
+        } else if pat.contains('.') {
+            let parts: Vec<&str> = pat.splitn(2, '.').collect();
+            format!(
+                "{} WHERE t.schema_name ILIKE '{}' AND t.table_name ILIKE '{}' AND {} ORDER BY 1, 2;",
+                base, parts[0], parts[1], type_filter
+            )
+        } else {
+            format!(
+                "{} WHERE t.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+                   AND t.schema_name NOT LIKE 'pg_temp_%' \
+                   AND {} \
+                   AND t.table_name ILIKE '{}' \
+                 ORDER BY 1, 2;",
+                base, type_filter, pat
+            )
+        }
+    } else {
+        format!(
+            "{} WHERE t.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+               AND t.schema_name NOT LIKE 'pg_temp_%' \
+               AND {} \
+             ORDER BY 1, 2;",
+            base, type_filter
+        )
+    }
+}
+
+fn apply_proc_pattern(base: &str, pattern: Option<&str>) -> String {
+    if let Some(p) = pattern {
+        let pat = pattern_to_like(p);
         if pat.contains('.') {
             let parts: Vec<&str> = pat.splitn(2, '.').collect();
             format!(
@@ -453,39 +557,9 @@ pub fn fallback_redshift_functions_query(pattern: Option<&str>, verbose: bool) -
     }
 }
 
-fn apply_redshift_table_pattern(base: &str, pattern: Option<&str>) -> String {
-    if let Some(p) = pattern {
-        let pat = p.replace('*', "%");
-        if pat == "%" || pat == "%.%" {
-            format!("{} AND schema_name NOT LIKE 'pg_temp_%' ORDER BY 1, 2;", base)
-        } else if pat.contains('.') {
-            let parts: Vec<&str> = pat.splitn(2, '.').collect();
-            format!(
-                "{} AND schema_name ILIKE '{}' AND table_name ILIKE '{}' ORDER BY 1, 2;",
-                base, parts[0], parts[1]
-            )
-        } else {
-            format!(
-                "{} AND schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
-                   AND schema_name NOT LIKE 'pg_temp_%' \
-                   AND table_name ILIKE '{}' \
-                 ORDER BY 1, 2;",
-                base, pat
-            )
-        }
-    } else {
-        format!(
-            "{} AND schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
-               AND schema_name NOT LIKE 'pg_temp_%' \
-             ORDER BY 1, 2;",
-            base
-        )
-    }
-}
-
 fn apply_pg_pattern(base: &str, pattern: Option<&str>, schema_col: &str, name_col: &str) -> String {
     if let Some(p) = pattern {
-        let pat = p.replace('*', "%");
+        let pat = pattern_to_like(p);
         if pat.contains('.') {
             let parts: Vec<&str> = pat.splitn(2, '.').collect();
             format!(

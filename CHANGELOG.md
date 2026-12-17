@@ -5,6 +5,17 @@ All notable changes to **RustSQL (`ruql`)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.0.13] - 2026-12-17
+
+### 🐛 `psql` Meta-Command Parity & Formatting Fixes
+
+- **Full `\d` / `\d+` Relation Inspection**: Added `+` verbose support (`Storage`, `Compression`, `Stats target`, column `Description` via `col_description`, and table `Description` via `obj_description`), `Collation`, identity/generated defaults, single-OID relation resolution, and `psql`-style footers (`Indexes`, `Check constraints`, `Foreign-key constraints`, `Referenced by`, `Triggers`, `Partition key`, `View definition`, `Persistence`, `Access method`, `Size`) on PostgreSQL and Redshift. `\d` / `\d+` without target or with wildcards now lists all relation types (tables, views, materialized views, sequences).
+- **Verbose `+` & Pattern Parity Across Meta-Commands**: Added `+` (`Description`, `Size`, `Access privileges`, `Persistence`, `Access method`) and wildcard (`*`, `?`) pattern support across `\l+`, `\dn+`, `\dt+`, `\dv+`, `\dm+`, `\ds+`, `\di+`, `\df+`, `\dT+`, `\dx` / `\dx+` (extension object listing), and `\sf` (`pg_get_functiondef` on PostgreSQL).
+- **Role Listing Fix (`\du` / `\dg`)**: Fixed inverted `rolcanlogin` logic (`NOT r.rolcanlogin` for `Cannot login`), added `Member of`, `No inheritance`, `Replication`, `Bypass RLS`, `Description` on `\du+`/`\dg+`, and converted `Attributes` via `array_to_string`.
+- **Table & REPL Polish**: Added decoding for `text[]`/`oid`/`"char"` columns, multiline cell wrapping with `+` continuation markers in aligned tables, and deduplicated `ERROR:` prefixes in REPL error messages and empty-query command tags.
+
+---
+
 ## [v0.0.12] - 2026-12-02
 
 ### 🐛 CLI & Output Formatting Fixes

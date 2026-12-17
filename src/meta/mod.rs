@@ -1,4 +1,5 @@
 use crate::connection::DbConnection;
+use crate::dialect::{escape_sql_literal, pattern_to_like, EngineDialect};
 use crate::error::{Result, RsqlError};
 use crate::output::{OutputFormat, QueryResult};
 use colored::Colorize;
@@ -59,23 +60,24 @@ pub enum MetaCommand {
     Quit,
     HelpGeneral,
     HelpSql(Option<String>),
-    ListDatabases,
-    ListSchemas(Option<String>),
-    ListTables(Option<String>),
-    ListViews(Option<String>),
-    ListMaterializedViews(Option<String>),
+    ListDatabases(Option<String>, bool),
+    ListSchemas(Option<String>, bool),
+    ListRelations(Option<String>, bool),
+    ListTables(Option<String>, bool),
+    ListViews(Option<String>, bool),
+    ListMaterializedViews(Option<String>, bool),
     ListIndexes(Option<String>, bool),
-    ListSequences(Option<String>),
+    ListSequences(Option<String>, bool),
     ListFunctions(Option<String>, bool),
     ListTypes(Option<String>, bool),
     ListPrivileges(Option<String>),
-    ListExtensions(Option<String>),
+    ListExtensions(Option<String>, bool),
     ListExternalTables(Option<String>),
     ListExternalPartitions(Option<String>, String),
     ListDatashares,
-    Describe(Option<String>, String),
+    Describe(Option<String>, String, bool),
     ShowFunction(String, bool),
-    ListUsers,
+    ListUsers(Option<String>, bool),
     ToggleExpanded(Option<String>),
     ToggleTiming(Option<bool>),
     ToggleTuplesOnly(Option<bool>),
@@ -120,11 +122,41 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
         "q" | "quit" => Some(MetaCommand::Quit),
         "?" => Some(MetaCommand::HelpGeneral),
         "h" | "help" => Some(MetaCommand::HelpSql(args.first().map(|s| s.to_string()))),
-        "l" | "list" | "l+" => Some(MetaCommand::ListDatabases),
-        "dn" | "dn+" => Some(MetaCommand::ListSchemas(args.first().map(|s| s.to_string()))),
-        "dt" | "dt+" => Some(MetaCommand::ListTables(args.first().map(|s| s.to_string()))),
-        "dv" | "dv+" => Some(MetaCommand::ListViews(args.first().map(|s| s.to_string()))),
-        "dm" | "dm+" => Some(MetaCommand::ListMaterializedViews(args.first().map(|s| s.to_string()))),
+        "l" | "list" | "l+" => {
+            let verbose = cmd == "l+";
+            Some(MetaCommand::ListDatabases(
+                args.first().map(|s| s.to_string()),
+                verbose,
+            ))
+        }
+        "dn" | "dn+" => {
+            let verbose = cmd == "dn+";
+            Some(MetaCommand::ListSchemas(
+                args.first().map(|s| s.to_string()),
+                verbose,
+            ))
+        }
+        "dt" | "dt+" => {
+            let verbose = cmd == "dt+";
+            Some(MetaCommand::ListTables(
+                args.first().map(|s| s.to_string()),
+                verbose,
+            ))
+        }
+        "dv" | "dv+" => {
+            let verbose = cmd == "dv+";
+            Some(MetaCommand::ListViews(
+                args.first().map(|s| s.to_string()),
+                verbose,
+            ))
+        }
+        "dm" | "dm+" => {
+            let verbose = cmd == "dm+";
+            Some(MetaCommand::ListMaterializedViews(
+                args.first().map(|s| s.to_string()),
+                verbose,
+            ))
+        }
         "di" | "di+" => {
             let verbose = cmd == "di+";
             Some(MetaCommand::ListIndexes(args.first().map(|s| s.to_string()), verbose))
@@ -133,14 +165,26 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
             let verbose = cmd == "df+";
             Some(MetaCommand::ListFunctions(args.first().map(|s| s.to_string()), verbose))
         }
-        "ds" | "ds+" => Some(MetaCommand::ListSequences(args.first().map(|s| s.to_string()))),
+        "ds" | "ds+" => {
+            let verbose = cmd == "ds+";
+            Some(MetaCommand::ListSequences(
+                args.first().map(|s| s.to_string()),
+                verbose,
+            ))
+        }
         "dsh" => Some(MetaCommand::ListDatashares),
         "dT" | "dT+" | "dt_type" => {
             let verbose = cmd.ends_with('+');
             Some(MetaCommand::ListTypes(args.first().map(|s| s.to_string()), verbose))
         }
         "dp" | "z" => Some(MetaCommand::ListPrivileges(args.first().map(|s| s.to_string()))),
-        "dx" | "dx+" => Some(MetaCommand::ListExtensions(args.first().map(|s| s.to_string()))),
+        "dx" | "dx+" => {
+            let verbose = cmd == "dx+";
+            Some(MetaCommand::ListExtensions(
+                args.first().map(|s| s.to_string()),
+                verbose,
+            ))
+        }
         "dex" => Some(MetaCommand::ListExternalTables(args.first().map(|s| s.to_string()))),
         "dep" => {
             if let Some(target) = args.first() {
@@ -155,18 +199,23 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
             }
         }
         "d" | "d+" => {
+            let verbose = cmd == "d+";
             if let Some(target) = args.first() {
                 if target.contains('*') || target.contains('?') {
-                    Some(MetaCommand::ListTables(Some(target.to_string())))
+                    Some(MetaCommand::ListRelations(Some(target.to_string()), verbose))
                 } else if target.contains('.') {
                     let parts: Vec<&str> = target.splitn(2, '.').collect();
-                    Some(MetaCommand::Describe(Some(parts[0].to_string()), parts[1].to_string()))
+                    Some(MetaCommand::Describe(
+                        Some(parts[0].to_string()),
+                        parts[1].to_string(),
+                        verbose,
+                    ))
                 } else {
-                    Some(MetaCommand::Describe(None, target.to_string()))
+                    Some(MetaCommand::Describe(None, target.to_string(), verbose))
                 }
             } else {
-                // If just \d without args, list tables and views
-                Some(MetaCommand::ListTables(None))
+                // If just \d / \d+ without args, list tables, views, matviews, sequences
+                Some(MetaCommand::ListRelations(None, verbose))
             }
         }
         "sf" | "sf+" => {
@@ -178,7 +227,13 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
                 None
             }
         }
-        "du" | "du+" | "dg" | "dg+" => Some(MetaCommand::ListUsers),
+        "du" | "du+" | "dg" | "dg+" => {
+            let verbose = cmd.ends_with('+');
+            Some(MetaCommand::ListUsers(
+                args.first().map(|s| s.to_string()),
+                verbose,
+            ))
+        }
         "cd" => Some(MetaCommand::ChangeDirectory(args.first().map(|s| s.to_string()))),
         "o" | "out" => Some(MetaCommand::Out(args.first().map(|s| s.to_string()))),
         "watch" => {
@@ -261,45 +316,56 @@ pub async fn execute_meta_command(
         MetaCommand::HelpSql(topic) => {
             print_sql_help(topic.as_deref());
         }
-        MetaCommand::ListDatabases => {
-            let sql = conn.dialect.list_databases_query();
-            run_and_display_meta_query(conn, state, sql).await?;
-        }
-        MetaCommand::ListSchemas(pattern) => {
-            let sql = conn.dialect.list_schemas_query(pattern.as_deref());
+        MetaCommand::ListDatabases(pattern, verbose) => {
+            let sql = conn.dialect.list_databases_query(pattern.as_deref(), verbose);
             run_and_display_meta_query(conn, state, &sql).await?;
         }
-        MetaCommand::ListTables(pattern) => {
-            let sql = conn.dialect.list_tables_query(pattern.as_deref());
+        MetaCommand::ListSchemas(pattern, verbose) => {
+            let sql = conn.dialect.list_schemas_query(pattern.as_deref(), verbose);
+            run_and_display_meta_query(conn, state, &sql).await?;
+        }
+        MetaCommand::ListRelations(pattern, verbose) => {
+            let sql = conn.dialect.list_relations_query(pattern.as_deref(), verbose);
             match run_and_display_meta_query(conn, state, &sql).await {
                 Ok(_) => {}
                 Err(_) if conn.dialect.has_external_support() => {
-                    let fallback = fallback_postgres_tables_query(pattern.as_deref());
+                    let fallback = fallback_postgres_relations_query(pattern.as_deref(), verbose, true);
                     run_and_display_meta_query(conn, state, &fallback).await?;
                 }
                 Err(e) => return Err(e),
             }
         }
-        MetaCommand::ListViews(pattern) => {
-            let sql = conn.dialect.list_views_query(pattern.as_deref());
+        MetaCommand::ListTables(pattern, verbose) => {
+            let sql = conn.dialect.list_tables_query(pattern.as_deref(), verbose);
+            match run_and_display_meta_query(conn, state, &sql).await {
+                Ok(_) => {}
+                Err(_) if conn.dialect.has_external_support() => {
+                    let fallback = fallback_postgres_relations_query(pattern.as_deref(), verbose, false);
+                    run_and_display_meta_query(conn, state, &fallback).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        MetaCommand::ListViews(pattern, verbose) => {
+            let sql = conn.dialect.list_views_query(pattern.as_deref(), verbose);
             run_and_display_meta_query(conn, state, &sql).await?;
         }
-        MetaCommand::ListMaterializedViews(pattern) => {
-            let sql = conn.dialect.list_materialized_views_query(pattern.as_deref());
+        MetaCommand::ListMaterializedViews(pattern, verbose) => {
+            let sql = conn.dialect.list_materialized_views_query(pattern.as_deref(), verbose);
             run_and_display_meta_query(conn, state, &sql).await?;
         }
         MetaCommand::ListIndexes(pattern, verbose) => {
             let sql = conn.dialect.list_indexes_query(pattern.as_deref(), verbose);
             run_and_display_meta_query(conn, state, &sql).await?;
         }
-        MetaCommand::ListSequences(pattern) => {
+        MetaCommand::ListSequences(pattern, verbose) => {
             if conn.dialect.has_external_support() {
                 if let Some(sql) = conn.dialect.list_datashares_query() {
                     println!("{}", "Listing Amazon Redshift Data Shares (use \\dsh or \\ds):".cyan().bold());
                     run_and_display_meta_query(conn, state, sql).await?;
                 }
             } else {
-                let sql = conn.dialect.list_sequences_query(pattern.as_deref());
+                let sql = conn.dialect.list_sequences_query(pattern.as_deref(), verbose);
                 run_and_display_meta_query(conn, state, &sql).await?;
             }
         }
@@ -322,9 +388,14 @@ pub async fn execute_meta_command(
             let sql = conn.dialect.list_privileges_query(pattern.as_deref());
             run_and_display_meta_query(conn, state, &sql).await?;
         }
-        MetaCommand::ListExtensions(_pattern) => {
-            if let Some(sql) = conn.dialect.list_extensions_query() {
-                run_and_display_meta_query(conn, state, sql).await?;
+        MetaCommand::ListExtensions(pattern, verbose) => {
+            let sql_opt = if verbose {
+                conn.dialect.list_extension_objects_query(pattern.as_deref())
+            } else {
+                conn.dialect.list_extensions_query(pattern.as_deref())
+            };
+            if let Some(sql) = sql_opt {
+                run_and_display_meta_query(conn, state, &sql).await?;
             } else {
                 println!("{}", "Extensions are not supported on Amazon Redshift.".yellow());
             }
@@ -353,15 +424,15 @@ pub async fn execute_meta_command(
                 println!("{}", "Data shares are only supported on Amazon Redshift.".yellow());
             }
         }
-        MetaCommand::Describe(schema, table) => {
-            describe_target(conn, state, schema.as_deref(), &table).await?;
+        MetaCommand::Describe(schema, table, verbose) => {
+            describe_target(conn, state, schema.as_deref(), &table, verbose).await?;
         }
         MetaCommand::ShowFunction(func_name, verbose) => {
             handle_show_function(&func_name, verbose, conn).await?;
         }
-        MetaCommand::ListUsers => {
-            let sql = conn.dialect.list_users_query();
-            run_and_display_meta_query(conn, state, sql).await?;
+        MetaCommand::ListUsers(pattern, verbose) => {
+            let sql = conn.dialect.list_users_query(pattern.as_deref(), verbose);
+            run_and_display_meta_query(conn, state, &sql).await?;
         }
         MetaCommand::ToggleExpanded(val) => {
             handle_expanded(val.as_deref(), state);
@@ -448,7 +519,7 @@ async fn run_and_display_meta_query(
     let rows = conn.client.query(sql, &[]).await?;
     let duration = start.elapsed();
     let res = QueryResult::from_rows(&rows, duration, None, &state.null_str);
-    res.display_target(
+    res.display_target_with_sep(
         state.format,
         state.timing,
         state.tuples_only,
@@ -456,26 +527,40 @@ async fn run_and_display_meta_query(
         state.pager,
         state.expanded,
         state.output_file.as_deref(),
+        &state.field_sep,
     )?;
     Ok(())
 }
 
-fn fallback_postgres_tables_query(pattern: Option<&str>) -> String {
-    let base = "SELECT \
-        n.nspname AS \"Schema\", \
-        c.relname AS \"Name\", \
-        CASE c.relkind \
-            WHEN 'r' THEN 'table' \
-            WHEN 'v' THEN 'view' \
-            ELSE 'other' \
-        END AS \"Type\", \
-        pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\" \
-     FROM pg_catalog.pg_class c \
-     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-     WHERE c.relkind IN ('r', 'v')";
+fn fallback_postgres_relations_query(
+    pattern: Option<&str>,
+    verbose: bool,
+    include_views: bool,
+) -> String {
+    let relkinds = if include_views { "'r', 'v'" } else { "'r'" };
+    let desc_col = if verbose {
+        ", pg_catalog.obj_description(c.oid, 'pg_class') AS \"Description\""
+    } else {
+        ""
+    };
+    let base = format!(
+        "SELECT \
+            n.nspname AS \"Schema\", \
+            c.relname AS \"Name\", \
+            CASE c.relkind \
+                WHEN 'r' THEN 'table' \
+                WHEN 'v' THEN 'view' \
+                ELSE 'other' \
+            END AS \"Type\", \
+            pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\"{} \
+         FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ({})",
+        desc_col, relkinds
+    );
 
     if let Some(p) = pattern {
-        let pat = p.replace('*', "%");
+        let pat = pattern_to_like(p);
         if pat == "%" || pat == "%.%" {
             format!("{} AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY 1, 2;", base)
         } else if pat.contains('.') {
@@ -501,40 +586,431 @@ fn fallback_postgres_tables_query(pattern: Option<&str>) -> String {
     }
 }
 
+struct RelationMetadata {
+    oid: u32,
+    schema: String,
+    name: String,
+    relkind: String,
+    description: Option<String>,
+    persistence: Option<String>,
+    access_method: Option<String>,
+    size: Option<String>,
+}
+
+fn relation_kind_label(relkind: &str) -> &'static str {
+    match relkind {
+        "r" => "Table",
+        "p" => "Partitioned table",
+        "v" => "View",
+        "m" => "Materialized view",
+        "S" => "Sequence",
+        "f" => "Foreign table",
+        "i" | "I" => "Index",
+        "c" => "Composite type",
+        _ => "Relation",
+    }
+}
+
+async fn fetch_relation_metadata(
+    conn: &DbConnection,
+    schema: Option<&str>,
+    table: &str,
+    verbose: bool,
+) -> Option<RelationMetadata> {
+    let tbl = escape_sql_literal(table);
+    let schema_filter = if let Some(s) = schema {
+        let sch = escape_sql_literal(s);
+        format!(
+            "AND (n.nspname = lower('{}') OR n.nspname = '{}' OR n.nspname ILIKE '{}')",
+            sch, sch, sch
+        )
+    } else {
+        "AND (n.nspname NOT LIKE 'pg_temp_%' OR pg_catalog.pg_table_is_visible(c.oid))".to_string()
+    };
+
+    let sql = format!(
+        "SELECT \
+            c.oid, \
+            n.nspname, \
+            c.relname, \
+            c.relkind::text, \
+            pg_catalog.obj_description(c.oid, 'pg_class') \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE (c.relname = lower('{}') OR c.relname = '{}' OR c.relname ILIKE '{}') \
+           {} \
+           AND c.relkind <> 't' \
+         ORDER BY \
+            CASE WHEN n.nspname IN ('pg_catalog', 'information_schema') THEN 1 ELSE 0 END, \
+            CASE WHEN pg_catalog.pg_table_is_visible(c.oid) THEN 0 ELSE 1 END, \
+            CASE WHEN c.relname = lower('{}') THEN 0 WHEN c.relname = '{}' THEN 1 ELSE 2 END, \
+            c.oid \
+         LIMIT 1;",
+        tbl, tbl, tbl, schema_filter, tbl, tbl
+    );
+
+    let rows = conn.client.query(&sql, &[]).await.ok()?;
+    let row = rows.first()?;
+    let oid: u32 = row.try_get(0).ok()?;
+    let rel_schema: String = row.try_get(1).ok()?;
+    let rel_name: String = row.try_get(2).ok()?;
+    let relkind: String = row.try_get(3).ok()?;
+    let description: Option<String> = row.try_get::<_, Option<String>>(4).ok().flatten();
+
+    let mut persistence = None;
+    let mut access_method = None;
+    let mut size = None;
+
+    if verbose && !matches!(conn.engine, EngineDialect::Redshift) {
+        let ver = match conn.engine {
+            EngineDialect::PostgresModern(v) | EngineDialect::PostgresLegacy(v) => v,
+            EngineDialect::Redshift => 0,
+        };
+        if ver >= 90100 {
+            let p_sql = format!(
+                "SELECT CASE c.relpersistence \
+                    WHEN 'p' THEN 'permanent' \
+                    WHEN 'u' THEN 'unlogged' \
+                    WHEN 't' THEN 'temporary' \
+                    ELSE NULL END \
+                 FROM pg_catalog.pg_class c WHERE c.oid = {};",
+                oid
+            );
+            if let Ok(prows) = conn.client.query(&p_sql, &[]).await {
+                if let Some(r) = prows.first() {
+                    persistence = r.try_get::<_, Option<String>>(0).ok().flatten();
+                }
+            }
+        }
+        if ver >= 120000 {
+            let am_sql = format!(
+                "SELECT am.amname \
+                 FROM pg_catalog.pg_class c \
+                 LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam \
+                 WHERE c.oid = {};",
+                oid
+            );
+            if let Ok(arows) = conn.client.query(&am_sql, &[]).await {
+                if let Some(r) = arows.first() {
+                    access_method = r.try_get::<_, Option<String>>(0).ok().flatten();
+                }
+            }
+        }
+        if ver >= 90000 && matches!(relkind.as_str(), "r" | "p" | "m" | "S" | "i" | "I") {
+            let s_sql = format!(
+                "SELECT pg_catalog.pg_size_pretty(pg_catalog.pg_table_size({}));",
+                oid
+            );
+            if let Ok(srows) = conn.client.query(&s_sql, &[]).await {
+                if let Some(r) = srows.first() {
+                    size = r.try_get::<_, Option<String>>(0).ok().flatten();
+                }
+            }
+        }
+    }
+
+    Some(RelationMetadata {
+        oid,
+        schema: rel_schema,
+        name: rel_name,
+        relkind,
+        description,
+        persistence,
+        access_method,
+        size,
+    })
+}
+
+fn format_index_def_line(
+    name: &str,
+    is_primary: bool,
+    is_unique: bool,
+    is_clustered: bool,
+    is_valid: bool,
+    index_def: &str,
+) -> String {
+    let mut parts = Vec::new();
+    if is_primary {
+        parts.push("PRIMARY KEY".to_string());
+    } else if is_unique {
+        parts.push("UNIQUE".to_string());
+    }
+    if !is_valid {
+        parts.push("INVALID".to_string());
+    }
+
+    let using_part = index_def
+        .find(" USING ")
+        .map(|pos| &index_def[pos + 7..])
+        .unwrap_or(index_def);
+    parts.push(using_part.to_string());
+
+    let mut line = format!("    \"{}\" {}", name, parts.join(", "));
+    if is_clustered {
+        line.push_str(" CLUSTER");
+    }
+    line
+}
+
+async fn build_describe_footer(
+    conn: &DbConnection,
+    meta: &RelationMetadata,
+    verbose: bool,
+) -> String {
+    let mut out = String::new();
+    let is_redshift = matches!(conn.engine, EngineDialect::Redshift);
+
+    // Partition key (PG 10+ partitioned tables)
+    if meta.relkind == "p" && !is_redshift {
+        let pk_sql = format!("SELECT pg_catalog.pg_get_partkeydef({});", meta.oid);
+        if let Ok(rows) = conn.client.query(&pk_sql, &[]).await {
+            if let Some(def) = rows
+                .first()
+                .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
+            {
+                out.push_str(&format!("Partition key: {}\n", def));
+            }
+        }
+    }
+
+    // Indexes
+    if matches!(meta.relkind.as_str(), "r" | "p" | "m") {
+        let idx_sql = format!(
+            "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, \
+                    pg_catalog.pg_get_indexdef(i.indexrelid, 0, true) \
+             FROM pg_catalog.pg_index i \
+             JOIN pg_catalog.pg_class c2 ON c2.oid = i.indexrelid \
+             WHERE i.indrelid = {} \
+             ORDER BY i.indisprimary DESC, i.indisunique DESC, c2.relname;",
+            meta.oid
+        );
+        if let Ok(rows) = conn.client.query(&idx_sql, &[]).await {
+            if !rows.is_empty() {
+                out.push_str("Indexes:\n");
+                for r in rows {
+                    let name: String = r.try_get(0).unwrap_or_default();
+                    let is_primary: bool = r.try_get(1).unwrap_or(false);
+                    let is_unique: bool = r.try_get(2).unwrap_or(false);
+                    let is_clustered: bool = r.try_get(3).unwrap_or(false);
+                    let is_valid: bool = r.try_get(4).unwrap_or(true);
+                    let index_def: String = r.try_get(5).unwrap_or_default();
+                    out.push_str(&format_index_def_line(
+                        &name,
+                        is_primary,
+                        is_unique,
+                        is_clustered,
+                        is_valid,
+                        &index_def,
+                    ));
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    // Check constraints
+    let chk_sql = format!(
+        "SELECT conname, pg_catalog.pg_get_constraintdef(oid, true) \
+         FROM pg_catalog.pg_constraint \
+         WHERE conrelid = {} AND contype = 'c' \
+         ORDER BY conname;",
+        meta.oid
+    );
+    if let Ok(rows) = conn.client.query(&chk_sql, &[]).await {
+        if !rows.is_empty() {
+            out.push_str("Check constraints:\n");
+            for r in rows {
+                let name: String = r.try_get(0).unwrap_or_default();
+                let def: String = r.try_get(1).unwrap_or_default();
+                out.push_str(&format!("    \"{}\" {}\n", name, def));
+            }
+        }
+    }
+
+    // Foreign-key constraints
+    let fk_sql = format!(
+        "SELECT conname, pg_catalog.pg_get_constraintdef(oid, true) \
+         FROM pg_catalog.pg_constraint \
+         WHERE conrelid = {} AND contype = 'f' \
+         ORDER BY conname;",
+        meta.oid
+    );
+    if let Ok(rows) = conn.client.query(&fk_sql, &[]).await {
+        if !rows.is_empty() {
+            out.push_str("Foreign-key constraints:\n");
+            for r in rows {
+                let name: String = r.try_get(0).unwrap_or_default();
+                let def: String = r.try_get(1).unwrap_or_default();
+                out.push_str(&format!("    \"{}\" {}\n", name, def));
+            }
+        }
+    }
+
+    // Referenced by
+    let ref_sql = format!(
+        "SELECT conrelid::pg_catalog.regclass::text, conname, pg_catalog.pg_get_constraintdef(oid, true) \
+         FROM pg_catalog.pg_constraint \
+         WHERE confrelid = {} AND contype = 'f' \
+         ORDER BY 1, 2;",
+        meta.oid
+    );
+    if let Ok(rows) = conn.client.query(&ref_sql, &[]).await {
+        if !rows.is_empty() {
+            out.push_str("Referenced by:\n");
+            for r in rows {
+                let tbl: String = r.try_get(0).unwrap_or_default();
+                let name: String = r.try_get(1).unwrap_or_default();
+                let def: String = r.try_get(2).unwrap_or_default();
+                out.push_str(&format!("    TABLE \"{}\" CONSTRAINT \"{}\" {}\n", tbl, name, def));
+            }
+        }
+    }
+
+    // Triggers (PostgreSQL)
+    if !is_redshift {
+        let trg_sql = format!(
+            "SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true) \
+             FROM pg_catalog.pg_trigger t \
+             WHERE t.tgrelid = {} AND NOT t.tgisinternal \
+             ORDER BY 1;",
+            meta.oid
+        );
+        if let Ok(rows) = conn.client.query(&trg_sql, &[]).await {
+            if !rows.is_empty() {
+                out.push_str("Triggers:\n");
+                for r in rows {
+                    let def: String = r.try_get(1).unwrap_or_default();
+                    out.push_str(&format!("    {}\n", def));
+                }
+            }
+        }
+    }
+
+    // View definition
+    if matches!(meta.relkind.as_str(), "v" | "m") {
+        let view_sql = format!("SELECT pg_catalog.pg_get_viewdef({}, true);", meta.oid);
+        if let Ok(rows) = conn.client.query(&view_sql, &[]).await {
+            if let Some(def) = rows
+                .first()
+                .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
+            {
+                out.push_str("View definition:\n");
+                for line in def.lines() {
+                    out.push_str(&format!(" {}\n", line));
+                }
+            }
+        }
+    }
+
+    if verbose {
+        if let Some(ref p) = meta.persistence {
+            if p != "permanent" {
+                out.push_str(&format!("Persistence: {}\n", p));
+            }
+        }
+        if let Some(ref am) = meta.access_method {
+            out.push_str(&format!("Access method: {}\n", am));
+        }
+        if let Some(ref sz) = meta.size {
+            out.push_str(&format!("Size: {}\n", sz));
+        }
+        if let Some(ref desc) = meta.description {
+            if !desc.is_empty() {
+                out.push_str(&format!("Description: {}\n", desc));
+            }
+        }
+    }
+
+    out
+}
+
+fn write_describe_text(text: &str, state: &AppState) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if let Some(ref file_path) = state.output_file {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file_path)?;
+        f.write_all(text.as_bytes())?;
+    } else {
+        print!("{}", text);
+    }
+    Ok(())
+}
+
 async fn describe_target(
     conn: &DbConnection,
     state: &AppState,
     schema: Option<&str>,
     table: &str,
+    verbose: bool,
 ) -> Result<()> {
+    let meta = fetch_relation_metadata(conn, schema, table, verbose).await;
+
     // 1. Try dialect describe table query
-    let local_sql = conn.dialect.describe_table_query(schema, table);
+    let local_sql = conn.dialect.describe_table_query(schema, table, verbose);
     match conn.client.query(&local_sql, &[]).await {
         Ok(rows) if !rows.is_empty() => {
-            let full_name = match schema {
-                Some(s) => format!("{}.{}", s, table),
-                None => table.to_string(),
-            };
-            println!("{}", format!("Table \"{}\":", full_name).cyan().bold());
+            if !state.tuples_only {
+                let header = if let Some(ref m) = meta {
+                    format!("{} \"{}.{}\"", relation_kind_label(&m.relkind), m.schema, m.name)
+                } else {
+                    let full_name = match schema {
+                        Some(s) => format!("{}.{}", s, table),
+                        None => table.to_string(),
+                    };
+                    format!("Table \"{}\"", full_name)
+                };
+                if state.output_file.is_some() {
+                    write_describe_text(&format!("{}\n", header), state)?;
+                } else {
+                    println!("{}", header.cyan().bold());
+                }
+            }
             let res = QueryResult::from_rows(&rows, Duration::from_millis(0), None, &state.null_str);
-            res.display_target(state.format, state.timing, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref())?;
+            res.display_target_with_sep(
+                state.format,
+                state.timing,
+                state.tuples_only,
+                state.border,
+                PagerMode::Off,
+                state.expanded,
+                state.output_file.as_deref(),
+                &state.field_sep,
+            )?;
+            if !state.tuples_only {
+                if let Some(ref m) = meta {
+                    let footer = build_describe_footer(conn, m, verbose).await;
+                    write_describe_text(&footer, state)?;
+                }
+            }
             return Ok(());
         }
         _ => {}
     }
 
     // 2. Fallback: Pure postgres catalog query (works on any PG and Redshift without dialect-specific columns)
+    let tbl = escape_sql_literal(table);
     let schema_filter = if let Some(s) = schema {
-        format!("AND (n.nspname = lower('{}') OR n.nspname = '{}' OR n.nspname ILIKE '{}')", s, s, s)
+        let sch = escape_sql_literal(s);
+        format!("AND (n.nspname = lower('{}') OR n.nspname = '{}' OR n.nspname ILIKE '{}')", sch, sch, sch)
     } else {
         "AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_temp_%'".to_string()
+    };
+    let desc_col = if verbose {
+        ", pg_catalog.col_description(a.attrelid, a.attnum) AS \"Description\""
+    } else {
+        ""
     };
     let fallback_sql = format!(
         "SELECT \
             a.attname AS \"Column\", \
             pg_catalog.format_type(a.atttypid, a.atttypmod) AS \"Type\", \
             CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS \"Nullable\", \
-            COALESCE(pg_catalog.pg_get_expr(d.adbin, d.adrelid), '') AS \"Default\" \
+            COALESCE(pg_catalog.pg_get_expr(d.adbin, d.adrelid), '') AS \"Default\"{} \
          FROM pg_catalog.pg_attribute a \
          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -545,17 +1021,43 @@ async fn describe_target(
          ORDER BY \
             CASE WHEN pg_catalog.pg_table_is_visible(c.oid) THEN 0 ELSE 1 END, \
             a.attnum;",
-        table, table, table, schema_filter
+        desc_col, tbl, tbl, tbl, schema_filter
     );
     if let Ok(rows) = conn.client.query(&fallback_sql, &[]).await {
         if !rows.is_empty() {
-            let full_name = match schema {
-                Some(s) => format!("{}.{}", s, table),
-                None => table.to_string(),
-            };
-            println!("{}", format!("Table \"{}\":", full_name).cyan().bold());
+            if !state.tuples_only {
+                let header = if let Some(ref m) = meta {
+                    format!("{} \"{}.{}\"", relation_kind_label(&m.relkind), m.schema, m.name)
+                } else {
+                    let full_name = match schema {
+                        Some(s) => format!("{}.{}", s, table),
+                        None => table.to_string(),
+                    };
+                    format!("Table \"{}\"", full_name)
+                };
+                if state.output_file.is_some() {
+                    write_describe_text(&format!("{}\n", header), state)?;
+                } else {
+                    println!("{}", header.cyan().bold());
+                }
+            }
             let res = QueryResult::from_rows(&rows, Duration::from_millis(0), None, &state.null_str);
-            res.display_target(state.format, state.timing, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref())?;
+            res.display_target_with_sep(
+                state.format,
+                state.timing,
+                state.tuples_only,
+                state.border,
+                PagerMode::Off,
+                state.expanded,
+                state.output_file.as_deref(),
+                &state.field_sep,
+            )?;
+            if !state.tuples_only {
+                if let Some(ref m) = meta {
+                    let footer = build_describe_footer(conn, m, verbose).await;
+                    write_describe_text(&footer, state)?;
+                }
+            }
             return Ok(());
         }
     }
@@ -576,7 +1078,7 @@ async fn describe_target(
                             .bold()
                     );
                     let res = QueryResult::from_rows(&rows, Duration::from_millis(0), None, &state.null_str);
-                    res.display_target(state.format, state.timing, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref())?;
+                    res.display_target_with_sep(state.format, state.timing, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref(), &state.field_sep)?;
 
                     // Also show partition location
                     if let Some(part_sql) = conn.dialect.list_external_partitions_query(schema, table) {
@@ -584,7 +1086,7 @@ async fn describe_target(
                             if !part_rows.is_empty() {
                                 println!("\n{}", "Sample External Partitions:".cyan());
                                 let part_res = QueryResult::from_rows(&part_rows, Duration::from_millis(0), None, &state.null_str);
-                                part_res.display_target(state.format, false, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref())?;
+                                part_res.display_target_with_sep(state.format, false, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref(), &state.field_sep)?;
                             }
                         }
                     }
@@ -594,19 +1096,23 @@ async fn describe_target(
         }
 
         // Also check svv_all_columns for Redshift (unifies local, view, external)
+        let tbl_esc = escape_sql_literal(table);
         let svv_sql = match schema {
-            Some(s) => format!(
-                "SELECT \
-                    column_name AS \"Column\", \
-                    data_type AS \"Type\", \
-                    CASE WHEN is_nullable = 'NO' THEN 'not null' ELSE '' END AS \"Nullable\", \
-                    COALESCE(column_default, '') AS \"Default\" \
-                 FROM svv_all_columns \
-                 WHERE (table_name = lower('{}') OR table_name = '{}' OR table_name ILIKE '{}') \
-                   AND (schema_name = lower('{}') OR schema_name = '{}' OR schema_name ILIKE '{}') \
-                 ORDER BY ordinal_position;",
-                table, table, table, s, s, s
-            ),
+            Some(s) => {
+                let sch_esc = escape_sql_literal(s);
+                format!(
+                    "SELECT \
+                        column_name AS \"Column\", \
+                        data_type AS \"Type\", \
+                        CASE WHEN is_nullable = 'NO' THEN 'not null' ELSE '' END AS \"Nullable\", \
+                        COALESCE(column_default, '') AS \"Default\" \
+                     FROM svv_all_columns \
+                     WHERE (table_name = lower('{}') OR table_name = '{}' OR table_name ILIKE '{}') \
+                       AND (schema_name = lower('{}') OR schema_name = '{}' OR schema_name ILIKE '{}') \
+                     ORDER BY ordinal_position;",
+                    tbl_esc, tbl_esc, tbl_esc, sch_esc, sch_esc, sch_esc
+                )
+            }
             None => format!(
                 "SELECT \
                     schema_name AS \"Schema\", \
@@ -619,7 +1125,7 @@ async fn describe_target(
                    AND schema_name NOT IN ('pg_catalog', 'information_schema') \
                    AND schema_name NOT LIKE 'pg_temp_%' \
                  ORDER BY schema_name, ordinal_position;",
-                table, table, table
+                tbl_esc, tbl_esc, tbl_esc
             ),
         };
         if let Ok(rows) = conn.client.query(&svv_sql, &[]).await {
@@ -630,7 +1136,7 @@ async fn describe_target(
                 };
                 println!("{}", format!("Table \"{}\":", full_name).cyan().bold());
                 let res = QueryResult::from_rows(&rows, Duration::from_millis(0), None, &state.null_str);
-                res.display_target(state.format, state.timing, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref())?;
+                res.display_target_with_sep(state.format, state.timing, state.tuples_only, state.border, PagerMode::Off, state.expanded, state.output_file.as_deref(), &state.field_sep)?;
                 return Ok(());
             }
         }
@@ -815,8 +1321,8 @@ fn print_general_help(has_external: bool) {
     println!("  \\pset <opt> [val]  set table options (format, null, tuples_only, fieldsep, border)");
     println!();
     println!("{}", "Informational Queries:".bold());
-    println!("  \\l, \\list          list all databases");
-    println!("  \\dn [pattern]      list schemas");
+    println!("  \\l, \\l+ [pat]     list all databases");
+    println!("  \\dn, \\dn+ [pat]    list schemas");
     println!("  \\dt, \\dt+ [pat]    list tables");
     println!("  \\dv, \\dv+ [pat]    list views");
     println!("  \\dm, \\dm+ [pat]    list materialized views");
@@ -826,9 +1332,9 @@ fn print_general_help(has_external: bool) {
     println!("  \\sf, \\sf+ <name>   show function / stored procedure source code");
     println!("  \\dT, \\dT+ [pat]    list data types");
     println!("  \\dp, \\z [pat]      list privileges / access grants");
-    println!("  \\dx, \\dx+          list installed extensions");
-    println!("  \\d <relation>      describe table columns, types, nullability");
-    println!("  \\du, \\dg           list users and roles");
+    println!("  \\dx, \\dx+ [pat]    list installed extensions (and objects with +)");
+    println!("  \\d, \\d+ [rel]      describe relation (or list relations)");
+    println!("  \\du, \\du+ [pat]    list users and roles (also \\dg, \\dg+)");
 
     if has_external {
         println!();
