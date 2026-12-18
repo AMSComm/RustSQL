@@ -146,3 +146,22 @@ fn test_cli_sslmode_flags_and_precedence() {
     let config_override = ConnectionConfig::from_cli(&args_override).unwrap();
     assert_eq!(config_override.ssl_mode, rustsql::config::SslMode::Disable);
 }
+
+#[test]
+fn test_connection_config_application_name_from_uri() {
+    let args = CliArgs::parse_from([
+        "rsql",
+        "postgres://analyst@warehouse.com:5432/analytics?application_name=bi_tool",
+        "-w",
+    ]);
+    let config = ConnectionConfig::from_cli(&args).unwrap();
+    assert_eq!(config.application_name.as_deref(), Some("bi_tool"));
+
+    let args_empty = CliArgs::parse_from([
+        "rsql",
+        "postgres://analyst@warehouse.com:5432/analytics?application_name=",
+        "-w",
+    ]);
+    let config_empty = ConnectionConfig::from_cli(&args_empty).unwrap();
+    assert_eq!(config_empty.application_name, None);
+}

@@ -303,51 +303,7 @@ impl DbConnection {
         Ok(())
     }
 
-    pub async fn connect(config: ConnectionConfig) -> Result<Self> {
-        let app_name = std::env::var("PGAPPNAME").unwrap_or_else(|_| "psql".to_string());
-
-        let mut pg_config = tokio_postgres::Config::new();
-        pg_config
-            .host(&config.host)
-            .port(config.port)
-            .user(&config.user)
-            .dbname(&config.dbname)
-            .application_name(&app_name);
-
-        if let Some(pass) = &config.password {
-            pg_config.password(pass);
-        }
-
-        // Keepalive configuration to maintain stable connection across bastion hosts, SSH tunnels and NAT
-        let keepalives = config.keepalives;
-        pg_config.keepalives(keepalives);
-
-        if keepalives {
-            let idle_secs = std::env::var("PGKEEPALIVES_IDLE")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(15);
-            pg_config.keepalives_idle(std::time::Duration::from_secs(idle_secs));
-
-            let interval_secs = std::env::var("PGKEEPALIVES_INTERVAL")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(5);
-            pg_config.keepalives_interval(std::time::Duration::from_secs(interval_secs));
-
-            let retries = std::env::var("PGKEEPALIVES_COUNT")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(3);
-            pg_config.keepalives_retries(retries);
-
-            let tcp_user_timeout = std::env::var("PGTCP_USER_TIMEOUT")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(30);
-            pg_config.tcp_user_timeout(std::time::Duration::from_secs(tcp_user_timeout));
-        }
-
+    pub async fn connect(mut config: ConnectionConfig) -> Result<Self> {
         let timeout_secs = std::env::var("PGCONNECT_TIMEOUT")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -355,152 +311,21 @@ impl DbConnection {
         let timeout_dur = std::time::Duration::from_secs(timeout_secs);
         let suppress_notices = Arc::new(AtomicUsize::new(0));
 
-        let (client, version_str, is_ssl) = match config.ssl_mode {
-            SslMode::Disable => {
-                match do_connect(&pg_config, NoTls, timeout_dur).await {
-                    ConnectResult::Ok(boxed) => {
-                        let (client, conn) = *boxed;
-                        spawn_connection(conn, Arc::clone(&suppress_notices));
-                        let v = query_version_string(&client).await?;
-                        (client, v, false)
-                    }
-                    ConnectResult::Err(e) => {
-                        return Err(RsqlError::Connection(format_connection_error(
-                            &e,
-                            &config.host,
-                            config.port,
-                        )));
-                    }
-                    ConnectResult::TimedOut => {
-                        return Err(RsqlError::Connection(format!(
-                            "connection to server at \"{}\", port {} failed: Operation timed out\n\tIs the server running on that host and accepting TCP/IP connections?\n\tCheck your VPN, AWS Security Group, and network routing.",
-                            config.host, config.port
-                        )));
-                    }
+        let use_app_name = config.application_name.is_some();
+        let (client, version_str, is_ssl) =
+            match try_connect(&config, use_app_name, timeout_dur, &suppress_notices).await {
+                Ok(connected) => connected,
+                Err(ConnectAttemptError::Pg(err))
+                    if use_app_name && is_unsupported_application_name_error(&err) =>
+                {
+                    // Mirror libpq's send_appname fallback when older servers reject application_name
+                    config.application_name = None;
+                    try_connect(&config, false, timeout_dur, &suppress_notices)
+                        .await
+                        .map_err(|retry_err| retry_err.into_rsql_error(&config.host, config.port))?
                 }
-            }
-            SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
-                let connector = create_tls_connector(config.ssl_mode)?;
-                match do_connect(&pg_config, connector, timeout_dur).await {
-                    ConnectResult::Ok(boxed) => {
-                        let (client, conn) = *boxed;
-                        spawn_connection(conn, Arc::clone(&suppress_notices));
-                        let v = query_version_string(&client).await?;
-                        (client, v, true)
-                    }
-                    ConnectResult::TimedOut => {
-                        return Err(RsqlError::Connection(format!(
-                            "connection to server at \"{}\", port {} failed: Operation timed out\n\tIs the server running on that host and accepting TCP/IP connections?\n\tCheck your VPN, AWS Security Group, and network routing.",
-                            config.host, config.port
-                        )));
-                    }
-                    ConnectResult::Err(e) => {
-                        return Err(RsqlError::Connection(format_connection_error(
-                            &e,
-                            &config.host,
-                            config.port,
-                        )));
-                    }
-                }
-            }
-            SslMode::Prefer => {
-                let connector = create_tls_connector(SslMode::Prefer)?;
-                match do_connect(&pg_config, connector, timeout_dur).await {
-                    ConnectResult::Ok(boxed) => {
-                        let (client, conn) = *boxed;
-                        spawn_connection(conn, Arc::clone(&suppress_notices));
-                        let v = query_version_string(&client).await?;
-                        (client, v, true)
-                    }
-                    ConnectResult::TimedOut => {
-                        return Err(RsqlError::Connection(format!(
-                            "connection to server at \"{}\", port {} failed: Operation timed out\n\tIs the server running on that host and accepting TCP/IP connections?\n\tCheck your VPN, AWS Security Group, and network routing.",
-                            config.host, config.port
-                        )));
-                    }
-                    ConnectResult::Err(err) => {
-                        // If network / TCP level failure, don't fall back to NoTls as TCP socket itself cannot connect
-                        if is_network_failure(&err) {
-                            return Err(RsqlError::Connection(format_connection_error(
-                                &err,
-                                &config.host,
-                                config.port,
-                            )));
-                        }
-
-                        // Server does not support SSL: fall back to unencrypted
-                        match do_connect(&pg_config, NoTls, timeout_dur).await {
-                            ConnectResult::Ok(boxed) => {
-                                let (client, conn) = *boxed;
-                                spawn_connection(conn, Arc::clone(&suppress_notices));
-                                let v = query_version_string(&client).await?;
-                                (client, v, false)
-                            }
-                            ConnectResult::TimedOut => {
-                                return Err(RsqlError::Connection(format!(
-                                    "connection to server at \"{}\", port {} failed: Operation timed out\n\tIs the server running on that host and accepting TCP/IP connections?",
-                                    config.host, config.port
-                                )));
-                            }
-                            ConnectResult::Err(fallback_err) => {
-                                return Err(RsqlError::Connection(format_connection_error(
-                                    &fallback_err,
-                                    &config.host,
-                                    config.port,
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-            SslMode::Allow => {
-                match do_connect(&pg_config, NoTls, timeout_dur).await {
-                    ConnectResult::Ok(boxed) => {
-                        let (client, conn) = *boxed;
-                        spawn_connection(conn, Arc::clone(&suppress_notices));
-                        let v = query_version_string(&client).await?;
-                        (client, v, false)
-                    }
-                    ConnectResult::TimedOut => {
-                        return Err(RsqlError::Connection(format!(
-                            "connection to server at \"{}\", port {} failed: Operation timed out\n\tIs the server running on that host and accepting TCP/IP connections?",
-                            config.host, config.port
-                        )));
-                    }
-                    ConnectResult::Err(e) => {
-                        if is_network_failure(&e) {
-                            return Err(RsqlError::Connection(format_connection_error(
-                                &e,
-                                &config.host,
-                                config.port,
-                            )));
-                        }
-                        let connector = create_tls_connector(SslMode::Allow)?;
-                        match do_connect(&pg_config, connector, timeout_dur).await {
-                            ConnectResult::Ok(boxed) => {
-                                let (client, conn) = *boxed;
-                                spawn_connection(conn, Arc::clone(&suppress_notices));
-                                let v = query_version_string(&client).await?;
-                                (client, v, true)
-                            }
-                            ConnectResult::TimedOut => {
-                                return Err(RsqlError::Connection(format!(
-                                    "connection to server at \"{}\", port {} failed: Operation timed out",
-                                    config.host, config.port
-                                )));
-                            }
-                            ConnectResult::Err(ssl_err) => {
-                                return Err(RsqlError::Connection(format_connection_error(
-                                    &ssl_err,
-                                    &config.host,
-                                    config.port,
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-        };
+                Err(err) => return Err(err.into_rsql_error(&config.host, config.port)),
+            };
 
         // Detect engine and version
         let engine = detect_engine(&client, &version_str).await?;
@@ -517,6 +342,215 @@ impl DbConnection {
             is_ssl,
             suppress_notices,
         })
+    }
+}
+
+enum ConnectAttemptError {
+    Pg(tokio_postgres::Error),
+    Fatal(RsqlError),
+}
+
+impl ConnectAttemptError {
+    fn into_rsql_error(self, host: &str, port: u16) -> RsqlError {
+        match self {
+            Self::Pg(err) => RsqlError::Connection(format_connection_error(&err, host, port)),
+            Self::Fatal(err) => err,
+        }
+    }
+}
+
+fn is_unsupported_application_name_error(err: &tokio_postgres::Error) -> bool {
+    let Some(db_err) = err.as_db_error() else {
+        return false;
+    };
+    let msg = db_err.message().to_ascii_lowercase();
+    msg.contains("application_name")
+        && (msg.contains("unrecognized configuration parameter")
+            || msg.contains("unsupported startup parameter")
+            || db_err.code().code() == "42704")
+}
+
+fn build_pg_config(config: &ConnectionConfig, include_app_name: bool) -> tokio_postgres::Config {
+    let mut pg_config = tokio_postgres::Config::new();
+    pg_config
+        .host(&config.host)
+        .port(config.port)
+        .user(&config.user)
+        .dbname(&config.dbname);
+
+    if include_app_name {
+        if let Some(app_name) = config.application_name.as_deref().filter(|s| !s.is_empty()) {
+            pg_config.application_name(app_name);
+        }
+    }
+
+    if let Some(pass) = &config.password {
+        pg_config.password(pass);
+    }
+
+    // Keepalive configuration to maintain stable connection across bastion hosts, SSH tunnels and NAT
+    let keepalives = config.keepalives;
+    pg_config.keepalives(keepalives);
+
+    if keepalives {
+        let idle_secs = std::env::var("PGKEEPALIVES_IDLE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15);
+        pg_config.keepalives_idle(std::time::Duration::from_secs(idle_secs));
+
+        let interval_secs = std::env::var("PGKEEPALIVES_INTERVAL")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(5);
+        pg_config.keepalives_interval(std::time::Duration::from_secs(interval_secs));
+
+        let retries = std::env::var("PGKEEPALIVES_COUNT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(3);
+        pg_config.keepalives_retries(retries);
+
+        let tcp_user_timeout = std::env::var("PGTCP_USER_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30);
+        pg_config.tcp_user_timeout(std::time::Duration::from_secs(tcp_user_timeout));
+    }
+
+    pg_config
+}
+
+async fn connect_with_tls<T>(
+    pg_config: &tokio_postgres::Config,
+    tls: T,
+    timeout_dur: std::time::Duration,
+    suppress_notices: &Arc<AtomicUsize>,
+    host: &str,
+    port: u16,
+    is_ssl: bool,
+) -> std::result::Result<(Client, String, bool), ConnectAttemptError>
+where
+    T: tokio_postgres::tls::MakeTlsConnect<tokio_postgres::Socket> + Send + 'static,
+    T::TlsConnect: Send,
+    T::Stream: Send,
+{
+    match do_connect(pg_config, tls, timeout_dur).await {
+        ConnectResult::Ok(boxed) => {
+            let (client, conn) = *boxed;
+            spawn_connection(conn, Arc::clone(suppress_notices));
+            let version = query_version_string(&client)
+                .await
+                .map_err(ConnectAttemptError::Fatal)?;
+            Ok((client, version, is_ssl))
+        }
+        ConnectResult::Err(err) => Err(ConnectAttemptError::Pg(err)),
+        ConnectResult::TimedOut => Err(ConnectAttemptError::Fatal(RsqlError::Connection(format!(
+            "connection to server at \"{}\", port {} failed: Operation timed out\n\tIs the server running on that host and accepting TCP/IP connections?\n\tCheck your VPN, AWS Security Group, and network routing.",
+            host, port
+        )))),
+    }
+}
+
+async fn try_connect(
+    config: &ConnectionConfig,
+    include_app_name: bool,
+    timeout_dur: std::time::Duration,
+    suppress_notices: &Arc<AtomicUsize>,
+) -> std::result::Result<(Client, String, bool), ConnectAttemptError> {
+    let pg_config = build_pg_config(config, include_app_name);
+
+    match config.ssl_mode {
+        SslMode::Disable => {
+            connect_with_tls(
+                &pg_config,
+                NoTls,
+                timeout_dur,
+                suppress_notices,
+                &config.host,
+                config.port,
+                false,
+            )
+            .await
+        }
+        SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
+            let connector =
+                create_tls_connector(config.ssl_mode).map_err(ConnectAttemptError::Fatal)?;
+            connect_with_tls(
+                &pg_config,
+                connector,
+                timeout_dur,
+                suppress_notices,
+                &config.host,
+                config.port,
+                true,
+            )
+            .await
+        }
+        SslMode::Prefer => {
+            let connector =
+                create_tls_connector(SslMode::Prefer).map_err(ConnectAttemptError::Fatal)?;
+            match connect_with_tls(
+                &pg_config,
+                connector,
+                timeout_dur,
+                suppress_notices,
+                &config.host,
+                config.port,
+                true,
+            )
+            .await
+            {
+                Ok(connected) => Ok(connected),
+                Err(ConnectAttemptError::Pg(err))
+                    if !is_network_failure(&err) && !is_unsupported_application_name_error(&err) =>
+                {
+                    connect_with_tls(
+                        &pg_config,
+                        NoTls,
+                        timeout_dur,
+                        suppress_notices,
+                        &config.host,
+                        config.port,
+                        false,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            }
+        }
+        SslMode::Allow => {
+            match connect_with_tls(
+                &pg_config,
+                NoTls,
+                timeout_dur,
+                suppress_notices,
+                &config.host,
+                config.port,
+                false,
+            )
+            .await
+            {
+                Ok(connected) => Ok(connected),
+                Err(ConnectAttemptError::Pg(err))
+                    if !is_network_failure(&err) && !is_unsupported_application_name_error(&err) =>
+                {
+                    let connector =
+                        create_tls_connector(SslMode::Allow).map_err(ConnectAttemptError::Fatal)?;
+                    connect_with_tls(
+                        &pg_config,
+                        connector,
+                        timeout_dur,
+                        suppress_notices,
+                        &config.host,
+                        config.port,
+                        true,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            }
+        }
     }
 }
 
@@ -640,5 +674,254 @@ mod tests {
             assert_eq!(counter.load(Ordering::Acquire), 1);
         }
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_build_pg_config_respects_application_name() {
+        let mut config = ConnectionConfig {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            user: "postgres".to_string(),
+            dbname: "postgres".to_string(),
+            password: None,
+            ssl_mode: SslMode::Disable,
+            keepalives: false,
+            application_name: Some("psql".to_string()),
+        };
+
+        let pg_with_app = build_pg_config(&config, true);
+        assert_eq!(pg_with_app.get_application_name(), Some("psql"));
+
+        let pg_without_app = build_pg_config(&config, false);
+        assert_eq!(pg_without_app.get_application_name(), None);
+
+        config.application_name = None;
+        let pg_none = build_pg_config(&config, true);
+        assert_eq!(pg_none.get_application_name(), None);
+    }
+
+    fn pg_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let len = (payload.len() + 4) as i32;
+        let mut buf = Vec::with_capacity(1 + 4 + payload.len());
+        buf.push(tag);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    fn pg_error_response(severity: &str, code: &str, message: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for (field, val) in [(b'S', severity), (b'C', code), (b'M', message)] {
+            payload.push(field);
+            payload.extend_from_slice(val.as_bytes());
+            payload.push(0);
+        }
+        payload.push(0);
+        pg_frame(b'E', &payload)
+    }
+
+    fn pg_row_description(col_name: &str, type_oid: i32, type_len: i16) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1i16.to_be_bytes());
+        payload.extend_from_slice(col_name.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        payload.extend_from_slice(&0i16.to_be_bytes());
+        payload.extend_from_slice(&type_oid.to_be_bytes());
+        payload.extend_from_slice(&type_len.to_be_bytes());
+        payload.extend_from_slice(&(-1i32).to_be_bytes());
+        payload.extend_from_slice(&0i16.to_be_bytes());
+        pg_frame(b'T', &payload)
+    }
+
+    fn pg_data_row(val: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1i16.to_be_bytes());
+        payload.extend_from_slice(&(val.len() as i32).to_be_bytes());
+        payload.extend_from_slice(val);
+        pg_frame(b'D', &payload)
+    }
+
+    async fn read_startup_params(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Vec<(String, String)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        loop {
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let len = i32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len - 4];
+            stream.read_exact(&mut body).await.unwrap();
+
+            let code = i32::from_be_bytes(body[0..4].try_into().unwrap());
+            if code == 80877103 {
+                // SSLRequest: decline SSL so Prefer falls back to plain startup
+                stream.write_all(b"N").await.unwrap();
+                continue;
+            }
+
+            let mut params = Vec::new();
+            let parts: Vec<&[u8]> = body[4..].split(|&b| b == 0).collect();
+            let mut i = 0;
+            while i + 1 < parts.len() && !parts[i].is_empty() {
+                params.push((
+                    String::from_utf8_lossy(parts[i]).to_string(),
+                    String::from_utf8_lossy(parts[i + 1]).to_string(),
+                ));
+                i += 2;
+            }
+            return params;
+        }
+    }
+
+    async fn serve_mock_pg_session(mut stream: tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        stream.write_all(&pg_frame(b'R', &0i32.to_be_bytes())).await.unwrap();
+        stream.write_all(&pg_frame(b'Z', b"I")).await.unwrap();
+
+        let mut current_query = String::new();
+        loop {
+            let mut hdr = [0u8; 5];
+            if stream.read_exact(&mut hdr).await.is_err() {
+                break;
+            }
+            let tag = hdr[0];
+            let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len - 4];
+            if stream.read_exact(&mut body).await.is_err() {
+                break;
+            }
+
+            match tag {
+                b'P' => {
+                    if let Some(stmt_end) = body.iter().position(|&b| b == 0) {
+                        let rest = &body[stmt_end + 1..];
+                        if let Some(q_end) = rest.iter().position(|&b| b == 0) {
+                            current_query = String::from_utf8_lossy(&rest[..q_end]).to_string();
+                        }
+                    }
+                    stream.write_all(&pg_frame(b'1', &[])).await.unwrap();
+                }
+                b'D' => {
+                    stream
+                        .write_all(&pg_frame(b't', &0i16.to_be_bytes()))
+                        .await
+                        .unwrap();
+                    let row_desc = if current_query.contains("usesuper") {
+                        pg_row_description("usesuper", 16, 1)
+                    } else {
+                        pg_row_description("col", 25, -1)
+                    };
+                    stream.write_all(&row_desc).await.unwrap();
+                }
+                b'B' => {
+                    stream.write_all(&pg_frame(b'2', &[])).await.unwrap();
+                }
+                b'E' => {
+                    let row = if current_query.contains("version()") {
+                        pg_data_row(b"PostgreSQL 8.0.2 on x86_64-unknown-linux-gnu")
+                    } else if current_query.contains("server_version_num") {
+                        pg_data_row(b"80002")
+                    } else {
+                        pg_data_row(&[0u8])
+                    };
+                    stream.write_all(&row).await.unwrap();
+                    stream.write_all(&pg_frame(b'C', b"SELECT 1\0")).await.unwrap();
+                }
+                b'S' => {
+                    stream.write_all(&pg_frame(b'Z', b"I")).await.unwrap();
+                }
+                b'X' => break,
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connect_retries_without_application_name_on_rejection() {
+        use tokio::io::AsyncWriteExt;
+
+        for ssl_mode in [SslMode::Disable, SslMode::Prefer] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_server = Arc::clone(&attempts);
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let attempt = attempts_server.fetch_add(1, Ordering::AcqRel);
+                    let params = read_startup_params(&mut stream).await;
+                    let has_app_name = params.iter().any(|(k, _)| k == "application_name");
+
+                    if attempt == 0 {
+                        assert!(has_app_name, "first attempt should send application_name");
+                        let err = pg_error_response(
+                            "FATAL",
+                            "42704",
+                            "unrecognized configuration parameter \"application_name\"",
+                        );
+                        stream.write_all(&err).await.unwrap();
+                    } else {
+                        assert!(!has_app_name, "retry attempt must omit application_name");
+                        serve_mock_pg_session(stream).await;
+                        break;
+                    }
+                }
+            });
+
+            let config = ConnectionConfig {
+                host: "127.0.0.1".to_string(),
+                port,
+                user: "postgres".to_string(),
+                dbname: "postgres".to_string(),
+                password: None,
+                ssl_mode,
+                keepalives: false,
+                application_name: Some("psql".to_string()),
+            };
+
+            let conn = DbConnection::connect(config).await.unwrap();
+            assert_eq!(conn.config.application_name, None);
+            assert_eq!(attempts.load(Ordering::Acquire), 2);
+            drop(conn);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connect_omits_application_name_when_config_is_none() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_server = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            attempts_server.fetch_add(1, Ordering::AcqRel);
+            let params = read_startup_params(&mut stream).await;
+            assert!(!params.iter().any(|(k, _)| k == "application_name"));
+            serve_mock_pg_session(stream).await;
+        });
+
+        let config = ConnectionConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            user: "postgres".to_string(),
+            dbname: "postgres".to_string(),
+            password: None,
+            ssl_mode: SslMode::Disable,
+            keepalives: false,
+            application_name: None,
+        };
+
+        let conn = DbConnection::connect(config).await.unwrap();
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+        drop(conn);
+        server.await.unwrap();
     }
 }

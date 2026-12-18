@@ -14,6 +14,7 @@ pub struct ConnectionConfig {
     pub password: Option<String>,
     pub ssl_mode: SslMode,
     pub keepalives: bool,
+    pub application_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +159,11 @@ impl ConnectionConfig {
                 .unwrap_or(true)
         };
 
+        let application_name = resolve_application_name(
+            uri_parsed.as_ref().and_then(|u| u.application_name.as_deref()),
+            env::var("PGAPPNAME").ok().as_deref(),
+        );
+
         Ok(ConnectionConfig {
             host: default_host,
             port: default_port,
@@ -166,8 +172,20 @@ impl ConnectionConfig {
             password,
             ssl_mode,
             keepalives,
+            application_name,
         })
     }
+}
+
+pub(crate) fn resolve_application_name(
+    uri_app_name: Option<&str>,
+    env_app_name: Option<&str>,
+) -> Option<String> {
+    uri_app_name
+        .or(env_app_name)
+        .or(Some("psql"))
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Default)]
@@ -179,6 +197,7 @@ struct ParsedUri {
     dbname: Option<String>,
     ssl_mode: Option<SslMode>,
     keepalives: Option<bool>,
+    application_name: Option<String>,
 }
 
 fn parse_postgres_uri(uri_str: &str) -> Result<ParsedUri> {
@@ -227,6 +246,7 @@ fn parse_postgres_uri(uri_str: &str) -> Result<ParsedUri> {
 
     let mut ssl_mode = None;
     let mut keepalives = None;
+    let mut application_name = None;
     if let Some(q) = query {
         for param in q.split('&') {
             if let Some((k, v)) = param.split_once('=') {
@@ -236,6 +256,8 @@ fn parse_postgres_uri(uri_str: &str) -> Result<ParsedUri> {
                     keepalives = Some(
                         v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"),
                     );
+                } else if k.eq_ignore_ascii_case("application_name") {
+                    application_name = Some(v.to_string());
                 }
             }
         }
@@ -249,6 +271,7 @@ fn parse_postgres_uri(uri_str: &str) -> Result<ParsedUri> {
         dbname,
         ssl_mode,
         keepalives,
+        application_name,
     })
 }
 
@@ -296,4 +319,27 @@ fn find_pgpass_password(host: &str, port: u16, dbname: &str, user: &str) -> Opti
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_application_name_precedence_and_empty() {
+        assert_eq!(resolve_application_name(None, None), Some("psql".to_string()));
+        assert_eq!(
+            resolve_application_name(None, Some("my_env_app")),
+            Some("my_env_app".to_string())
+        );
+        assert_eq!(resolve_application_name(None, Some("")), None);
+        assert_eq!(
+            resolve_application_name(Some("my_uri_app"), Some("my_env_app")),
+            Some("my_uri_app".to_string())
+        );
+        assert_eq!(
+            resolve_application_name(Some(""), Some("my_env_app")),
+            None
+        );
+    }
 }
