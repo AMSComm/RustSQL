@@ -5,6 +5,14 @@ All notable changes to **RustSQL (`ruql`)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.0.15] - 2026-12-18
+
+### 🐛 Connection Compatibility Fixes
+
+- **`libpq`-Compatible `application_name` Handling & Fallback**: Added `?application_name=...` URI parameter parsing (with URI → `PGAPPNAME` → `"psql"` fallback precedence) and omitted `application_name` from the `StartupMessage` when empty. Added transparent automatic retry without `application_name` when connecting to servers that reject the startup parameter (`FATAL: unrecognized configuration parameter "application_name"`), matching `libpq`/`psql` behavior across all `SslMode` settings.
+
+---
+
 ## [v0.0.14] - 2026-12-18
 
 ### 🐛 Redshift Datashare & Cross-Database Lazy Introspection
