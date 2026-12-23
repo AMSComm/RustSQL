@@ -86,6 +86,41 @@ fn configure_keybindings(rl: &mut Editor<RsqlHelper, rustyline::history::Default
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReplLineAction {
+    Ignore,
+    MetaOrHelp,
+    IncompleteQuery,
+    CompleteQuery(String),
+}
+
+/// Accumulates a readline line into `query_buffer` (preserving newlines) and returns
+/// the resulting REPL action without recording incomplete SQL lines prematurely.
+fn process_repl_line(query_buffer: &mut String, line: &str) -> ReplLineAction {
+    let trimmed = line.trim();
+
+    if query_buffer.is_empty() {
+        if trimmed.is_empty() {
+            return ReplLineAction::Ignore;
+        }
+        if trimmed.starts_with('\\') || trimmed.eq_ignore_ascii_case("help") {
+            return ReplLineAction::MetaOrHelp;
+        }
+        query_buffer.push_str(line.trim_end());
+    } else {
+        query_buffer.push('\n');
+        query_buffer.push_str(line.trim_end());
+    }
+
+    if query_buffer.trim_end().ends_with(';') {
+        let full_query = query_buffer.trim().to_string();
+        query_buffer.clear();
+        ReplLineAction::CompleteQuery(full_query)
+    } else {
+        ReplLineAction::IncompleteQuery
+    }
+}
+
 pub async fn run_interactive_repl(
     mut conn: DbConnection,
     mut state: AppState,
@@ -310,91 +345,81 @@ pub async fn run_interactive_repl(
             Ok(line) => {
                 let trimmed = line.trim();
 
-                // If empty buffer and empty line, continue
-                if query_buffer.is_empty() && trimmed.is_empty() {
-                    continue;
-                }
+                match process_repl_line(&mut query_buffer, &line) {
+                    ReplLineAction::Ignore => continue,
+                    ReplLineAction::MetaOrHelp => {
+                        let _ = rl.add_history_entry(trimmed);
 
-                let _ = rl.add_history_entry(line.as_str());
-
-                // Check meta-command if at start of statement
-                if query_buffer.is_empty() && trimmed.starts_with('\\') {
-                    if let Some(meta) = parse_meta_command(trimmed) {
-                        let is_connect = matches!(meta, crate::meta::MetaCommand::Connect(..));
-                        match execute_meta_command(meta, &mut conn, &mut state).await {
-                            Ok(true) => {
-                                if is_connect {
-                                    session_tracker.on_reconnect();
-                                    keepalive_enabled.store(conn.config.keepalives, Ordering::Relaxed);
-                                    let _ = conn_watch_tx.send((
-                                        Arc::clone(&conn.client),
-                                        Arc::clone(&conn.dialect),
-                                        Arc::clone(&conn.suppress_notices),
-                                    ));
-                                    preload_cache(&conn, &completer).await;
+                        if trimmed.starts_with('\\') {
+                            if let Some(meta) = parse_meta_command(trimmed) {
+                                let is_connect =
+                                    matches!(meta, crate::meta::MetaCommand::Connect(..));
+                                match execute_meta_command(meta, &mut conn, &mut state).await {
+                                    Ok(true) => {
+                                        if is_connect {
+                                            session_tracker.on_reconnect();
+                                            keepalive_enabled
+                                                .store(conn.config.keepalives, Ordering::Relaxed);
+                                            let _ = conn_watch_tx.send((
+                                                Arc::clone(&conn.client),
+                                                Arc::clone(&conn.dialect),
+                                                Arc::clone(&conn.suppress_notices),
+                                            ));
+                                            preload_cache(&conn, &completer).await;
+                                        }
+                                        continue;
+                                    }
+                                    Ok(false) => break, // Quit
+                                    Err(e) => {
+                                        eprintln!("{}", format!("{}", e).red());
+                                        continue;
+                                    }
                                 }
-                                continue;
-                            }
-                            Ok(false) => break, // Quit
-                            Err(e) => {
-                                eprintln!("{}", format!("{}", e).red());
+                            } else {
+                                eprintln!("Invalid command \\{}. Try \\? for help.", &trimmed[1..]);
                                 continue;
                             }
                         }
-                    } else {
-                        eprintln!("Invalid command \\{}. Try \\? for help.", &trimmed[1..]);
-                        continue;
+
+                        // "help" -> \?
+                        let _ = execute_meta_command(
+                            crate::meta::MetaCommand::HelpGeneral,
+                            &mut conn,
+                            &mut state,
+                        )
+                        .await;
                     }
-                }
-
-                // If "help", treat as \?
-                if query_buffer.is_empty() && trimmed.eq_ignore_ascii_case("help") {
-                    let _ = execute_meta_command(
-                        crate::meta::MetaCommand::HelpGeneral,
-                        &mut conn,
-                        &mut state,
-                    )
-                    .await;
-                    continue;
-                }
-
-                // Append line to buffer
-                if !query_buffer.is_empty() {
-                    query_buffer.push(' ');
-                }
-                query_buffer.push_str(trimmed);
-
-                // Check if query is complete (ends with semicolon)
-                if query_buffer.ends_with(';') {
-                    let full_query = query_buffer.trim().to_string();
-                    query_buffer.clear();
-                    completer.set_query_prefix("");
-                    state.last_query = full_query.clone();
-
-                    is_query_running.store(true, Ordering::Relaxed);
-                    let outcome = execute_query_with_session(
-                        &mut conn,
-                        &full_query,
-                        &state,
-                        session_tracker.needs_keepalive(),
-                    )
-                    .await;
-                    is_query_running.store(false, Ordering::Relaxed);
-
-                    if outcome.reconnected {
-                        session_tracker.on_reconnect();
+                    ReplLineAction::IncompleteQuery => {
+                        completer.set_query_prefix(&query_buffer);
                     }
-                    if outcome.succeeded {
-                        session_tracker.on_query(&full_query);
-                    }
+                    ReplLineAction::CompleteQuery(full_query) => {
+                        let _ = rl.add_history_entry(full_query.as_str());
+                        completer.set_query_prefix("");
+                        state.last_query = full_query.clone();
 
-                    let _ = conn_watch_tx.send((
-                        Arc::clone(&conn.client),
-                        Arc::clone(&conn.dialect),
-                        Arc::clone(&conn.suppress_notices),
-                    ));
-                } else {
-                    completer.set_query_prefix(&query_buffer);
+                        is_query_running.store(true, Ordering::Relaxed);
+                        let outcome = execute_query_with_session(
+                            &mut conn,
+                            &full_query,
+                            &state,
+                            session_tracker.needs_keepalive(),
+                        )
+                        .await;
+                        is_query_running.store(false, Ordering::Relaxed);
+
+                        if outcome.reconnected {
+                            session_tracker.on_reconnect();
+                        }
+                        if outcome.succeeded {
+                            session_tracker.on_query(&full_query);
+                        }
+
+                        let _ = conn_watch_tx.send((
+                            Arc::clone(&conn.client),
+                            Arc::clone(&conn.dialect),
+                            Arc::clone(&conn.suppress_notices),
+                        ));
+                    }
                 }
             }
             Err(ReadlineError::Interrupted) => {
@@ -1044,5 +1069,93 @@ mod tests {
             format_repl_error(&"connection closed"),
             "ERROR: connection closed"
         );
+    }
+
+    #[test]
+    fn test_process_repl_line_multiline_query_preserves_newlines() {
+        let mut buf = String::new();
+
+        assert_eq!(process_repl_line(&mut buf, ""), ReplLineAction::Ignore);
+        assert_eq!(process_repl_line(&mut buf, "\\dt"), ReplLineAction::MetaOrHelp);
+        assert_eq!(process_repl_line(&mut buf, "help"), ReplLineAction::MetaOrHelp);
+
+        assert_eq!(
+            process_repl_line(&mut buf, "select count(*)"),
+            ReplLineAction::IncompleteQuery
+        );
+        assert_eq!(
+            process_repl_line(&mut buf, "from table_1"),
+            ReplLineAction::IncompleteQuery
+        );
+        assert_eq!(
+            process_repl_line(&mut buf, ";"),
+            ReplLineAction::CompleteQuery("select count(*)\nfrom table_1\n;".to_string())
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_process_repl_line_preserves_indentation_and_handles_recalled_multiline() {
+        let mut buf = String::new();
+
+        assert_eq!(
+            process_repl_line(&mut buf, "select count(*)"),
+            ReplLineAction::IncompleteQuery
+        );
+        assert_eq!(
+            process_repl_line(&mut buf, "  from table_1   "),
+            ReplLineAction::IncompleteQuery
+        );
+        assert_eq!(
+            process_repl_line(&mut buf, "  ;  "),
+            ReplLineAction::CompleteQuery("select count(*)\n  from table_1\n  ;".to_string())
+        );
+
+        // Recalled multiline entry submitted as-is
+        assert_eq!(
+            process_repl_line(&mut buf, "select count(*)\nfrom table_1\n;"),
+            ReplLineAction::CompleteQuery("select count(*)\nfrom table_1\n;".to_string())
+        );
+        assert!(buf.is_empty());
+
+        // Recalled multiline entry edited to remove trailing semicolon continues prompting
+        assert_eq!(
+            process_repl_line(&mut buf, "select count(*)\nfrom table_1"),
+            ReplLineAction::IncompleteQuery
+        );
+        assert_eq!(
+            process_repl_line(&mut buf, "where id > 0;"),
+            ReplLineAction::CompleteQuery(
+                "select count(*)\nfrom table_1\nwhere id > 0;".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_multiline_history_round_trip() {
+        use rustyline::history::{DefaultHistory, History, SearchDirection};
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "rsql_multiline_history_test_{}.txt",
+            std::process::id()
+        ));
+        let entry = "select count(*)\nfrom table_1\n;";
+
+        {
+            let mut rl: Editor<RsqlHelper, DefaultHistory> = Editor::new().unwrap();
+            rl.add_history_entry(entry).unwrap();
+            rl.save_history(&temp_path).unwrap();
+        }
+
+        let mut rl_loaded: Editor<RsqlHelper, DefaultHistory> = Editor::new().unwrap();
+        rl_loaded.load_history(&temp_path).unwrap();
+        let recalled = rl_loaded
+            .history()
+            .get(0, SearchDirection::Forward)
+            .unwrap()
+            .expect("expected saved multiline history entry");
+        assert_eq!(recalled.entry, entry);
+
+        let _ = std::fs::remove_file(&temp_path);
     }
 }
