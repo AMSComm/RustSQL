@@ -5,6 +5,14 @@ All notable changes to **RustSQL (`ruql`)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.0.16] - 2026-12-23
+
+### 🐛 REPL Multiline History Fix
+
+- **Full Multiline Query Recall on `Up` / `Down`**: Defer `add_history_entry` until a SQL statement completes (`;`) or a meta-command/`help` is entered, and join multiline lines with `\n` instead of spaces. Pressing `Up` after entering a multiline query now recalls the entire query block with its line breaks and indentation intact, while `Ctrl+C` discards incomplete buffers without polluting history.
+
+---
+
 ## [v0.0.15] - 2026-12-18
 
 ### 🐛 Connection Compatibility Fixes
